@@ -284,9 +284,21 @@ cmd_test() {
 }
 
 cmd_bench_bw() {
+    # one profile per GPU, benched as its rank serves: the TP-local expert slice, that rank's NUMA
+    # node and CPU-executor thread count (BENCH_CPU_THREADS, the engine's worker count per rank)
     [ -x "$FT" ] || die "no ft binary at $FT"
     cd "$FT_DIR" || die "cannot cd to $FT_DIR"
-    "$FT" bench bw --model "$MODEL"
+    local gpus=() node
+    if [ -n "$GPU" ]; then IFS=, read -r -a gpus <<< "$GPU"; else for ((i = 0; i < TP_SIZE; i++)); do gpus+=("$i"); done; fi
+    for g in "${gpus[@]}"; do
+        node=$(cat "/sys/bus/pci/devices/$(nvidia-smi -i "$g" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f' | sed 's/^0000\(....\)/\1/')/numa_node" 2>/dev/null || echo -1)
+        echo "== GPU $g (NUMA node $node)"
+        if [ "$node" -ge 0 ] 2>/dev/null; then
+            numactl --cpunodebind="$node" --membind="$node" "$FT" bench bw --model "$MODEL" --gpu "$g" --tensor-parallel-size "$TP_SIZE" --cpu-threads "${BENCH_CPU_THREADS:-9}"
+        else
+            "$FT" bench bw --model "$MODEL" --gpu "$g" --tensor-parallel-size "$TP_SIZE" --cpu-threads "${BENCH_CPU_THREADS:-9}"
+        fi
+    done
 }
 
 case "${1:-}" in
