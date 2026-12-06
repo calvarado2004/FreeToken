@@ -121,6 +121,8 @@ def read_token_map(path: str, vocab_size: int) -> torch.Tensor:
 
 
 class MTPProposer(Proposer):
+    # the draft layers are the target family's TP-aware decoder layers, read through its TP-aware reader
+    supports_tp = True
     radix_lookahead = True
 
     @classmethod
