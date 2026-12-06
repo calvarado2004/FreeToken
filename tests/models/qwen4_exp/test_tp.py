@@ -98,10 +98,15 @@ def test_rank_tensors_tile_the_tp1_tensors(checkpoint, tp):
 def test_rank_tensors_fit_the_rank_model(checkpoint, tp):
     from .common import meta_state_dict
 
+    # the tensors TP cuts; test_weight's synthetic checkpoint is not shape-faithful elsewhere (its PLE
+    # projections are arbitrary), and replicated tensors keep their TP=1 shape by the tiling test above
+    cut = {*FUSED, *ROW_SPLIT, *COL_SPLIT, f"{ATTN}.qkv_proj.weight"}
     for rank in range(tp):
         loaded = _load(checkpoint, tp, rank)
         model = meta_state_dict(checkpoint)
-        for key, tensor in loaded.items():
+        assert cut <= loaded.keys()
+        for key in sorted(cut):
+            tensor = loaded[key]
             if key.endswith(("embed_tokens.weight", "lm_head.weight")):
                 # the last vocab shard may be short; the vocab-parallel layers mask rows past the vocab
                 assert tensor.shape[0] <= model[key].shape[0] and tensor.shape[1:] == model[key].shape[1:], key
