@@ -9,15 +9,17 @@
 #   ./freetoken-qwen4.sh logs      follow the log
 #   ./freetoken-qwen4.sh test      send one request
 #   ./freetoken-qwen4.sh bench-bw  measure PCIe and CPU bandwidth for --moe-strategy hybrid
+#   ./freetoken-qwen4.sh print-cmd the ft serve command start would run, one argument per line
 #
 # The checkpoint is the in-house FP8-block quantization: routed and MTP experts in FP8 with one
 # scale per 128x128 block, everything else bf16. Its 41 GB n-gram (PLE) table stays in the
 # checkpoint files and is read per request (--ple-backend disk), so it costs no VRAM or RAM.
 #
-# Two serving shapes, picked from the environment:
-#   TP_SIZE=4 (default)          experts split over the four cards, misses go hybrid
-#   TP_SIZE=1 SPECULATIVE_MTP=1  one card plus the NUMA CPU executor, MTP drafts
-#                                (FreeToken serves speculative decoding at TP 1 only)
+# FreeToken loads Qwen4 at TP 1 only (qwen4_exp weight loading and its fp8 expert reader), which
+# is the shape it was built for: the dense weights, KV and a slice of the experts on one card
+# (GPU, default 0), every expert miss either fetched over PCIe or run by the CPU executor on the
+# card's NUMA node (--moe-strategy hybrid splits them by the measured bandwidths, see bench-bw).
+# SPECULATIVE_MTP=1 drafts with the checkpoint's MTP head.
 
 set -uo pipefail
 
@@ -30,7 +32,8 @@ PORT="${PORT:-8081}"
 SSL_CERTFILE="${SSL_CERTFILE:-/etc/ssl/levelg.io/fullchain.pem}"
 SSL_KEYFILE="${SSL_KEYFILE:-/etc/ssl/levelg.io/privkey.pem}"
 TLS_SERVER_NAME="${TLS_SERVER_NAME:-lenovo-thinkstation.levelg.io}"
-TP_SIZE="${TP_SIZE:-4}"
+TP_SIZE="${TP_SIZE:-1}"
+GPU="${GPU:-0}"
 MEMORY_RATIO="${MEMORY_RATIO:-0.88}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-4096}"
@@ -38,7 +41,8 @@ EXPERT_LOAD="${EXPERT_LOAD:-parallel}"
 MOE_STRATEGY="${MOE_STRATEGY:-hybrid}"
 MOE_CACHE_SIZE="${MOE_CACHE_SIZE:-}"
 NUM_PAGES="${NUM_PAGES:-}"
-KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS:-262144}"
+# ~20 KB of bf16 KV per token over the 10 full-attention layers: 64K tokens is ~1.3 GB of the card.
+KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS:-65536}"
 # Ampere has no FP8 tensor cores: the indexer keys and KV stay bf16.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"
@@ -80,7 +84,47 @@ service_pids() {
     } | sort -un
 }
 
+# The ft serve argv for the current settings, in SERVE_CMD. Refuses settings FreeToken cannot load.
+build_serve_cmd() {
+    [ "$TP_SIZE" = "1" ] || die "TP_SIZE=$TP_SIZE: FreeToken loads Qwen4 at TP 1 only; pick the card with GPU instead"
+    local spec=()
+    [ "$SPECULATIVE_MTP" = "1" ] && spec=(--speculative-algorithm mtp --speculative-num-steps "$SPECULATIVE_NUM_STEPS")
+    local cache_geometry=()
+    [ -n "$MOE_CACHE_SIZE" ] && cache_geometry+=(--moe-cache-size "$MOE_CACHE_SIZE")
+    [ -n "$NUM_PAGES" ] && cache_geometry+=(--num-pages "$NUM_PAGES")
+    [ -n "$KV_RESERVE_TOKENS" ] && cache_geometry+=(--kv-reserve-tokens "$KV_RESERVE_TOKENS")
+    SERVE_CMD=(
+        "$FT" serve
+        --model "$MODEL"
+        --served-model-name "$SERVED_MODEL_NAME"
+        --host "$HOST" --port "$PORT"
+        --ssl-certfile "$SSL_CERTFILE"
+        --ssl-keyfile "$SSL_KEYFILE"
+        --tensor-parallel-size "$TP_SIZE"
+        --gpu "$GPU"
+        --dtype bfloat16
+        --memory-ratio "$MEMORY_RATIO"
+        --max-running-requests "$MAX_RUNNING_REQUESTS"
+        --max-prefill-length "$MAX_PREFILL_LENGTH"
+        --expert-load "$EXPERT_LOAD"
+        --moe-strategy "$MOE_STRATEGY"
+        --kv-cache-dtype "$KV_CACHE_DTYPE"
+        --indexer-kv-dtype "$INDEXER_KV_DTYPE"
+        --mamba-ssm-cache-dtype "$MAMBA_SSM_CACHE_DTYPE"
+        --ple-backend "$PLE_BACKEND"
+        ${cache_geometry[@]+"${cache_geometry[@]}"}
+        ${spec[@]+"${spec[@]}"}
+    )
+}
+
+cmd_print_cmd() {
+    build_serve_cmd || exit 1
+    printf '%s\n' "${SERVE_CMD[@]}"
+}
+
 cmd_start() {
+    # settings FreeToken cannot load are refused before anything is touched
+    build_serve_cmd || exit 1
     [ -x "$FT" ] || die "no ft binary at $FT (run: cd $FT_DIR && uv venv && uv pip install -e '.[accel]')"
     [ -f "$MODEL/config.json" ] || die "no checkpoint at $MODEL"
     [ -r "$SSL_CERTFILE" ] || die "TLS certificate is not readable: $SSL_CERTFILE"
@@ -101,44 +145,13 @@ cmd_start() {
     done
     [ "$waited" -gt 0 ] && echo " ok"
 
-    local spec=()
-    if [ "$SPECULATIVE_MTP" = "1" ]; then
-        [ "$TP_SIZE" = "1" ] || die "SPECULATIVE_MTP=1 needs TP_SIZE=1 (FreeToken serves speculative decoding at TP 1 only)"
-        spec=(--speculative-algorithm mtp --speculative-num-steps "$SPECULATIVE_NUM_STEPS")
-    fi
-    local cache_geometry=()
-    [ -n "$MOE_CACHE_SIZE" ] && cache_geometry+=(--moe-cache-size "$MOE_CACHE_SIZE")
-    [ -n "$NUM_PAGES" ] && cache_geometry+=(--num-pages "$NUM_PAGES")
-    [ -n "$KV_RESERVE_TOKENS" ] && cache_geometry+=(--kv-reserve-tokens "$KV_RESERVE_TOKENS")
-
-    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (TP=$TP_SIZE, moe $MOE_STRATEGY, memory-ratio $MEMORY_RATIO${spec:+, MTP x$SPECULATIVE_NUM_STEPS})"
+    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (GPU $GPU, moe $MOE_STRATEGY, memory-ratio $MEMORY_RATIO$([ "$SPECULATIVE_MTP" = "1" ] && echo ", MTP x$SPECULATIVE_NUM_STEPS"))"
     : > "$LOG"
     cd "$FT_DIR" || die "cannot cd to $FT_DIR"
-    local serve_cmd=(
-        "$FT" serve
-        --model "$MODEL"
-        --served-model-name "$SERVED_MODEL_NAME"
-        --host "$HOST" --port "$PORT"
-        --ssl-certfile "$SSL_CERTFILE"
-        --ssl-keyfile "$SSL_KEYFILE"
-        --tensor-parallel-size "$TP_SIZE"
-        --dtype bfloat16
-        --memory-ratio "$MEMORY_RATIO"
-        --max-running-requests "$MAX_RUNNING_REQUESTS"
-        --max-prefill-length "$MAX_PREFILL_LENGTH"
-        --expert-load "$EXPERT_LOAD"
-        --moe-strategy "$MOE_STRATEGY"
-        --kv-cache-dtype "$KV_CACHE_DTYPE"
-        --indexer-kv-dtype "$INDEXER_KV_DTYPE"
-        --mamba-ssm-cache-dtype "$MAMBA_SSM_CACHE_DTYPE"
-        --ple-backend "$PLE_BACKEND"
-        "${cache_geometry[@]}"
-        "${spec[@]}"
-    )
     if [ "$LOG_TO_STDOUT" = "1" ]; then
-        setsid "${serve_cmd[@]}" > >(tee -a "$LOG") 2>&1 < /dev/null &
+        setsid "${SERVE_CMD[@]}" > >(tee -a "$LOG") 2>&1 < /dev/null &
     else
-        setsid "${serve_cmd[@]}" >> "$LOG" 2>&1 < /dev/null &
+        setsid "${SERVE_CMD[@]}" >> "$LOG" 2>&1 < /dev/null &
     fi
     echo $! > "$PIDFILE"
 
@@ -275,5 +288,6 @@ case "${1:-}" in
     logs)     cmd_logs ;;
     test)     cmd_test ;;
     bench-bw) cmd_bench_bw ;;
-    *) echo "usage: $0 {start|stop [--force]|kill|restart|status|logs|test|bench-bw}"; exit 2 ;;
+    print-cmd) cmd_print_cmd ;;
+    *) echo "usage: $0 {start|stop [--force]|kill|restart|status|logs|test|bench-bw|print-cmd}"; exit 2 ;;
 esac
