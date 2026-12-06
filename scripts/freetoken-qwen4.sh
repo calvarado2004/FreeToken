@@ -50,6 +50,9 @@ NUM_PAGES="${NUM_PAGES:-}"
 #   332K tokens (ratio 0.88)  86 / 176 tok/s;  600K (0.92)  86 / 152 tok/s;  1M (0.92)  69 / 90 tok/s
 # 600K keeps single-stream decode and gives the expert cache what the KV does not take.
 KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS-614400}"  # empty: no reserve
+# The context the server advertises (/v1/models max_model_len) and admits: what the KV holds, not
+# the checkpoint's 1M rope table, so clients size prompts to what fits. Empty: the model's own.
+MAX_CONTEXT="${MAX_CONTEXT-$KV_RESERVE_TOKENS}"
 # Ampere has no FP8 tensor cores: the indexer keys and KV stay bf16.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"
@@ -102,6 +105,7 @@ build_serve_cmd() {
     [ -n "$MOE_CACHE_SIZE" ] && cache_geometry+=(--moe-cache-size "$MOE_CACHE_SIZE")
     [ -n "$NUM_PAGES" ] && cache_geometry+=(--num-pages "$NUM_PAGES")
     [ -n "$KV_RESERVE_TOKENS" ] && cache_geometry+=(--kv-reserve-tokens "$KV_RESERVE_TOKENS")
+    [ -n "$MAX_CONTEXT" ] && cache_geometry+=(--max-seq-len-override "$MAX_CONTEXT")
     local placement=()
     [ -n "$GPU" ] && placement+=(--gpu "$GPU")
     [ "$TEXT_ONLY" = "1" ] && placement+=(--text-model-only)

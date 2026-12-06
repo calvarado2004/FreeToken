@@ -76,6 +76,7 @@ def test_default_command_is_tp4_hybrid_with_vision_and_the_table_on_disk(server_
     assert _get(server_parser, ns, "--moe-strategy") == "hybrid"
     assert _get(server_parser, ns, "--ple-backend") == "disk"
     assert _get(server_parser, ns, "--kv-reserve-tokens") == 614400
+    assert _get(server_parser, ns, "--max-seq-len-override") == 614400, "advertise the context the KV holds"
     assert _get(server_parser, ns, "--enable-cache-report"), "the card gates read cached_tokens"
     assert _get(server_parser, ns, "--ssl-certfile") and _get(server_parser, ns, "--ssl-keyfile")
     assert _get(server_parser, ns, "--model").endswith("/models/Qwen4-35B-A3B-FP8B")
@@ -107,7 +108,7 @@ def test_every_operator_override_still_parses(server_parser):
 
 def test_unset_optional_knobs_emit_nothing():
     argv = _argv(KV_RESERVE_TOKENS="")
-    for flag in ("--moe-cache-size", "--num-pages", "--kv-reserve-tokens", "--speculative-algorithm"):
+    for flag in ("--moe-cache-size", "--num-pages", "--kv-reserve-tokens", "--max-seq-len-override", "--speculative-algorithm"):
         assert flag not in argv
 
 
