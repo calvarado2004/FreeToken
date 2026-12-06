@@ -38,15 +38,18 @@ TLS_SERVER_NAME="${TLS_SERVER_NAME:-lenovo-thinkstation.levelg.io}"
 TP_SIZE="${TP_SIZE:-4}"
 TEXT_ONLY="${TEXT_ONLY:-0}"
 GPU="${GPU:-}"
-MEMORY_RATIO="${MEMORY_RATIO:-0.88}"
+MEMORY_RATIO="${MEMORY_RATIO:-0.92}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-4096}"
 EXPERT_LOAD="${EXPERT_LOAD:-parallel}"
 MOE_STRATEGY="${MOE_STRATEGY:-hybrid}"
 MOE_CACHE_SIZE="${MOE_CACHE_SIZE:-}"
 NUM_PAGES="${NUM_PAGES:-}"
-# ~20 KB of bf16 KV per token over the 10 full-attention layers: 64K tokens is ~1.3 GB of the card.
-KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS-262144}"  # empty: no reserve
+# Per rank, ~10.6 KB of bf16 KV per token (one KV head and the indexer keys over the 10 sparse-attention
+# layers). Measured on the four A4000s (2026-12-06, one stream / four streams aggregate):
+#   332K tokens (ratio 0.88)  86 / 176 tok/s;  600K (0.92)  86 / 152 tok/s;  1M (0.92)  69 / 90 tok/s
+# 600K keeps single-stream decode and gives the expert cache what the KV does not take.
+KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS-614400}"  # empty: no reserve
 # Ampere has no FP8 tensor cores: the indexer keys and KV stay bf16.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"

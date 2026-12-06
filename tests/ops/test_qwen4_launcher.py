@@ -75,7 +75,7 @@ def test_default_command_is_tp4_hybrid_with_vision_and_the_table_on_disk(server_
     assert not _get(server_parser, ns, "--text-model-only"), "the vision tower is head-sharded at TP 4"
     assert _get(server_parser, ns, "--moe-strategy") == "hybrid"
     assert _get(server_parser, ns, "--ple-backend") == "disk"
-    assert _get(server_parser, ns, "--kv-reserve-tokens") == 262144
+    assert _get(server_parser, ns, "--kv-reserve-tokens") == 614400
     assert _get(server_parser, ns, "--enable-cache-report"), "the card gates read cached_tokens"
     assert _get(server_parser, ns, "--ssl-certfile") and _get(server_parser, ns, "--ssl-keyfile")
     assert _get(server_parser, ns, "--model").endswith("/models/Qwen4-35B-A3B-FP8B")
