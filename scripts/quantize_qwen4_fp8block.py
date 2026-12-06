@@ -38,7 +38,7 @@ IGNORE = ["lm_head"]
 def _tiny_model_dir(model: str, out: str) -> str:
     """A 2-layer random-init copy of ``model``'s architecture with 4 experts, for smoke tests."""
     import torch
-    from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
+    from transformers import AutoConfig, Qwen4MoeForConditionalGeneration
 
     config = AutoConfig.from_pretrained(model, trust_remote_code=True)
     text = config.text_config
@@ -65,11 +65,30 @@ def _tiny_model_dir(model: str, out: str) -> str:
     tiny = Qwen4MoeForConditionalGeneration(config).to(torch.bfloat16)
     os.makedirs(out, exist_ok=True)
     tiny.save_pretrained(out)
-    AutoProcessor.from_pretrained(model, trust_remote_code=True).save_pretrained(out)
+    _copy_side_files(model, out)
     # A model built from a config has no MTP head (llm-compressor attaches it in from_pretrained, from
     # the checkpoint's mtp.* tensors), so give the tiny checkpoint the real head cut to its experts.
     _write_tiny_mtp(model, out, text.num_experts)
     return out
+
+
+# written by save_pretrained / oneshot; every other non-weight file of the source travels verbatim
+_WEIGHT_FILES = ("config.json", "generation_config.json", "model.safetensors.index.json")
+
+
+def _copy_side_files(source: str, out: str) -> None:
+    """The tokenizer, chat template and image / video processor configs, copied as the source ships
+    them: loading the processor would need torchvision, and RTN reads no calibration data."""
+    import shutil
+
+    for name in os.listdir(source):
+        path = os.path.join(source, name)
+        if name in _WEIGHT_FILES or name.endswith(".safetensors") or name.startswith(".") or os.path.exists(os.path.join(out, name)):
+            continue
+        if os.path.isdir(path):
+            shutil.copytree(path, os.path.join(out, name))
+        else:
+            shutil.copy(path, os.path.join(out, name))
 
 
 def _write_tiny_mtp(model: str, out: str, num_experts: int) -> None:
@@ -120,13 +139,13 @@ def main() -> None:
     from llmcompressor import oneshot
     from llmcompressor.modifiers.quantization import QuantizationModifier
     from llmcompressor.utils import load_context
-    from transformers import AutoProcessor, Qwen4MoeForConditionalGeneration
+    from transformers import AutoTokenizer, Qwen4MoeForConditionalGeneration
 
     source = args.model
     if args.tiny:
         source = _tiny_model_dir(args.model, os.path.join(args.offload_folder, "tiny-bf16"))
 
-    processor = AutoProcessor.from_pretrained(source, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=True)
     with load_context(Qwen4MoeForConditionalGeneration, load_mtp=True):
         model = Qwen4MoeForConditionalGeneration.from_pretrained(
             source,
@@ -139,7 +158,8 @@ def main() -> None:
         raise SystemExit("this transformers build loads no MTP head for Qwen4 MoE; install transformers from git")
 
     recipe = QuantizationModifier(scheme=SCHEME, targets=EXPERT_TARGETS, ignore=IGNORE)
-    oneshot(model=model, processor=processor, recipe=recipe, output_dir=args.out)
+    oneshot(model=model, processor=tokenizer, recipe=recipe, output_dir=args.out)
+    _copy_side_files(source, args.out)
 
     with open(os.path.join(args.out, "config.json"), encoding="utf-8") as fh:
         q = json.load(fh).get("quantization_config") or {}
