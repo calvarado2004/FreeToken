@@ -126,9 +126,14 @@ def _tp_slicer(hf_config):
       ``o_proj`` columns;
     * Gated DeltaNet: ``in_proj_qkv`` and ``conv1d`` cut q, k and v separately, ``in_proj_z`` /
       ``in_proj_b`` / ``in_proj_a`` / ``A_log`` / ``dt_bias`` by value head, ``out_proj`` columns;
-    * shared expert: gate/up rows, down columns; embeddings and ``lm_head`` by vocab row.
+    * shared expert: gate/up rows, down columns; embeddings and ``lm_head`` by vocab row;
+    * vision tower (``visual.*``): the fused ``attn.qkv`` weight and bias cut q, k and v by head,
+      ``linear_fc1`` (blocks and merger) rows, ``attn.proj`` / ``linear_fc2`` weight columns. Their
+      biases are added on every rank before the all-reduce, so rank 0 keeps them and the others
+      hold zeros: the sum carries each bias exactly once.
 
-    Everything else (norms, router, shared-expert gate, indexer, hyper-connections, PLE) is replicated.
+    Everything else (norms, router, shared-expert gate, indexer, hyper-connections, PLE, patch and
+    position embeddings) is replicated.
     """
     tp = get_tp_info()
     if tp.size == 1:
@@ -162,6 +167,24 @@ def _tp_slicer(hf_config):
         lo = tp.rank * per
         return t[lo:min(lo + per, t.shape[0])]
 
+    def vision_qkv(t: torch.Tensor) -> torch.Tensor:
+        # q|k|v stacked, each [num_heads * head_dim] rows (the tower reads them as view(S, 3, heads, head_dim))
+        return torch.cat([rows(part) for part in t.chunk(3, dim=0)], dim=0)
+
+    def rank0_bias(t: torch.Tensor) -> torch.Tensor:
+        return t if tp.rank == 0 else torch.zeros_like(t)
+
+    vision_rules = (
+        (".attn.qkv.weight", vision_qkv),
+        (".attn.qkv.bias", vision_qkv),
+        (".attn.proj.weight", cols),
+        (".attn.proj.bias", rank0_bias),
+        (".linear_fc1.weight", rows),
+        (".linear_fc1.bias", rows),
+        (".linear_fc2.weight", cols),
+        (".linear_fc2.bias", rank0_bias),
+    )
+
     rules = (
         (".self_attn.q_proj.weight", rows),
         (".self_attn.k_proj.weight", kv_head),
@@ -185,6 +208,13 @@ def _tp_slicer(hf_config):
     sharded_modules = tuple(suffix.rpartition(".")[0] for suffix, _ in rules if suffix.endswith(".weight"))
 
     def slice_(name: str, t: torch.Tensor) -> torch.Tensor:
+        if name.startswith(VISION_KEY_PREFIXES):
+            for suffix, fn in vision_rules:
+                if name.endswith(suffix):
+                    if t.dtype in _QUANT_DTYPES:
+                        raise NotImplementedError(f"{name}: a quantized vision tower is not sharded for TP > 1")
+                    return fn(t).clone(memory_format=torch.contiguous_format)
+            return t
         for suffix, fn in rules:
             if name.endswith(suffix):
                 if t.dtype in _QUANT_DTYPES:
@@ -351,8 +381,6 @@ def iter_weights(
     """
     hf_config = cached_load_hf_config(model_path)
     tp_slice = _tp_slicer(hf_config)
-    if tp_slice is not None and include_non_moe and include_vision:
-        raise NotImplementedError("qwen4_exp shards the text model only under TP > 1; serve with --text-model-only")
     stacked = include_moe_experts and parse_config(hf_config).expert_quant == "none"
     if not include_non_moe and not stacked:
         return
@@ -462,13 +490,15 @@ def iter_mtp_expert_pieces(model_path: str):
 
 
 def iter_vision_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
-    """The vision tower alone, named as iter_weights names it."""
+    """The vision tower alone, named and cut for this rank as iter_weights names and cuts it."""
+    tp_slice = _tp_slicer(cached_load_hf_config(model_path))
     for file in iter_weight_files(model_path):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in f.keys():
                 name = _rename(raw_name)
                 if name is not None and name.startswith(VISION_KEY_PREFIXES):
-                    yield name, f.get_tensor(raw_name)
+                    tensor = f.get_tensor(raw_name)
+                    yield name, tensor if tp_slice is None else tp_slice(name, tensor)
 
 
 # ======================================================================================

@@ -145,13 +145,51 @@ def test_quantized_dense_projections_are_refused_under_tp():
     assert cut("model.layers.1.self_attn.q_norm.weight", norm) is norm
 
 
-def test_vision_needs_text_model_only_under_tp(checkpoint):
+def test_vision_tower_loads_head_sharded_under_tp(checkpoint):
+    """The tower rides along under TP: its fused qkv is cut q, k and v by head, so the ranks tile it."""
+    from freetoken.models.qwen4_exp.weight import iter_vision_weights
+
+    def load(tp: int, rank: int) -> dict[str, torch.Tensor]:
+        _set_tp(tp, rank)
+        install_quant_config(checkpoint)
+        return dict(iter_weights_with_vision(checkpoint)) | {n: t.clone() for n, t in iter_vision_weights(checkpoint, torch.device("cpu"))}
+
+    full = load(1, 0)
+    ranks = [load(2, r) for r in range(2)]
+    qkv = "visual.blocks.0.attn.qkv.weight"
+    parts = [g[qkv].chunk(3, dim=0) for g in ranks]
+    assert torch.equal(torch.cat([torch.cat([p[i] for p in parts]) for i in range(3)]), full[qkv])
+    assert all(torch.equal(g["visual.merger.norm.weight"], full["visual.merger.norm.weight"]) for g in ranks)
+
+
+def iter_weights_with_vision(folder: str):
     from freetoken.models.qwen4_exp.weight import iter_weights
 
-    _set_tp(2, 0)
-    install_quant_config(checkpoint)
-    with pytest.raises(NotImplementedError, match="--text-model-only"):
-        next(iter_weights(checkpoint, torch.device("cpu"), include_moe_experts=False, include_non_moe=True, include_vision=True))
+    for name, t in iter_weights(folder, torch.device("cpu"), include_moe_experts=False, include_non_moe=True, include_vision=True):
+        if name.startswith("visual."):
+            yield name, t.clone()
+
+
+def test_vision_row_parallel_biases_live_on_rank_zero_only():
+    """proj / fc2 biases are added before the all-reduce: rank 0 keeps them, the others carry zeros."""
+    from freetoken.models.qwen4_exp.weight import _tp_slicer
+
+    text = SimpleNamespace(linear_num_key_heads=2, linear_key_head_dim=32, linear_num_value_heads=4,
+                           linear_value_head_dim=32, num_key_value_heads=2)
+    bias, col_bias = torch.arange(8.0) + 1, torch.arange(16.0) + 1
+    for rank in range(4):
+        _set_tp(4, rank)
+        cut = _tp_slicer(SimpleNamespace(text_config=text))
+        for name in ("visual.blocks.3.attn.proj.bias", "visual.blocks.3.mlp.linear_fc2.bias", "visual.merger.linear_fc2.bias"):
+            assert torch.equal(cut(name, bias), bias if rank == 0 else torch.zeros_like(bias)), (rank, name)
+        assert torch.equal(cut("visual.blocks.3.mlp.linear_fc1.bias", col_bias), col_bias[rank * 4:(rank + 1) * 4])
+        assert torch.equal(cut("visual.blocks.3.attn.proj.weight", torch.eye(8)), torch.eye(8)[:, rank * 2:(rank + 1) * 2])
+        # qkv bias: q, k and v each cut by head
+        qkv = torch.arange(24.0)
+        want = torch.cat([qkv[o + rank * 2:o + (rank + 1) * 2] for o in (0, 8, 16)])
+        assert torch.equal(cut("visual.blocks.3.attn.qkv.bias", qkv), want)
+        norm = torch.ones(8)
+        assert cut("visual.blocks.3.norm1.weight", norm) is norm
 
 
 def _qwen4_35b(**overrides):

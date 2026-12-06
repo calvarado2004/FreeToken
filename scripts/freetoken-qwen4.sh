@@ -19,9 +19,9 @@
 # routed expert's intermediate dim (one 128-block of 512 per rank) are split per rank; the 2 KV
 # heads are replicated across rank pairs. Each rank keeps a slice of every expert in its GPU cache
 # and runs misses on its NUMA node's CPU executor (--moe-strategy hybrid splits them by the measured
-# bandwidths, see bench-bw). Under TP the text model is served alone (--text-model-only): the
-# vision tower is not sharded. GPU pins the ranks to cards (comma-separated, entry i = rank i);
-# empty uses every card. TP_SIZE=1 serves one card with the vision tower. SPECULATIVE_MTP=1 drafts
+# bandwidths, see bench-bw). The vision tower is head-sharded the same way at any TP; TEXT_ONLY=1
+# serves the text model alone (--text-model-only). GPU pins the ranks to cards (comma-separated,
+# entry i = rank i); empty uses every card. SPECULATIVE_MTP=1 drafts
 # with the checkpoint's MTP head at any TP (every rank commits rank 0's drafts).
 
 set -uo pipefail
@@ -36,6 +36,7 @@ SSL_CERTFILE="${SSL_CERTFILE:-/etc/ssl/levelg.io/fullchain.pem}"
 SSL_KEYFILE="${SSL_KEYFILE:-/etc/ssl/levelg.io/privkey.pem}"
 TLS_SERVER_NAME="${TLS_SERVER_NAME:-lenovo-thinkstation.levelg.io}"
 TP_SIZE="${TP_SIZE:-4}"
+TEXT_ONLY="${TEXT_ONLY:-0}"
 GPU="${GPU:-}"
 MEMORY_RATIO="${MEMORY_RATIO:-0.88}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
@@ -98,7 +99,7 @@ build_serve_cmd() {
     [ -n "$KV_RESERVE_TOKENS" ] && cache_geometry+=(--kv-reserve-tokens "$KV_RESERVE_TOKENS")
     local placement=()
     [ -n "$GPU" ] && placement+=(--gpu "$GPU")
-    [ "$TP_SIZE" != "1" ] && placement+=(--text-model-only)
+    [ "$TEXT_ONLY" = "1" ] && placement+=(--text-model-only)
     SERVE_CMD=(
         "$FT" serve
         --model "$MODEL"
