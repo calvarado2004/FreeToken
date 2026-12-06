@@ -145,7 +145,7 @@ def test_fp8_block_scales_are_read_from_weight_scale(ct_quant):
 # a synthetic checkpoint in llm-compressor's layout, through the real readers
 # ======================================================================================
 
-EH, EI, NE = 256, 128, 3  # expert hidden / intermediate (block multiples), experts per layer
+EH, EI, NE = 256, 256, 3  # expert hidden / intermediate (block multiples; EI / 2 is one block for the TP=2 cut), experts per layer
 MOE_LAYERS = (0, 1)
 
 
@@ -275,19 +275,39 @@ def test_mtp_expert_reader_refuses_a_scale_the_dialect_does_not_name(tmp_path):
         list(iter_mtp_expert_pieces(folder))
 
 
-def test_qwen4_weights_load_at_tp_1_only(ct_checkpoint):
-    """The launcher pins TP_SIZE=1 because of this guard; if it is ever lifted, revisit the launcher."""
-    from freetoken.models.qwen4_exp.weight import iter_weights
+@pytest.mark.parametrize("reader", ["routed", "mtp"])
+def test_tp2_expert_pieces_tile_the_tp1_pieces(ct_checkpoint, reader):
+    """Each rank holds whole 128-blocks of the intermediate dim: gate / up and their scales by row, down and its scale by column."""
+    import freetoken.distributed.info as info_mod
+    from freetoken.distributed import DistributedInfo
+    from freetoken.models.qwen4_exp import iter_expert_pieces
+    from freetoken.models.qwen4_exp.weight import iter_mtp_expert_pieces
 
     folder, _ = ct_checkpoint
     install_quant_config(folder)
-    previous = try_get_tp_info()
-    set_tp_info(rank=0, size=2)
+
+    def read(tp: int, rank: int) -> dict:
+        info_mod._TP_INFO = DistributedInfo(rank, tp)
+        if reader == "routed":
+            pieces = iter_expert_pieces(folder, _expert_config(), QuantKind.FP8_BLOCK, parallel=False)
+        else:
+            pieces = iter_mtp_expert_pieces(folder)
+        return {(layer, e): p for layer, e, _hi, p in pieces}
+
+    previous = info_mod._TP_INFO
     try:
-        with pytest.raises(NotImplementedError, match="TP=1"):
-            next(iter_weights(folder, torch.device("cpu"), include_moe_experts=False, include_non_moe=True))
+        full = read(1, 0)
+        ranks = [read(2, r) for r in range(2)]
     finally:
-        set_tp_info(rank=previous.rank, size=previous.size)
+        info_mod._TP_INFO = previous
+    assert full.keys() == ranks[0].keys() == ranks[1].keys()
+    for key, ref in full.items():
+        for role, t in ref.items():
+            axis = 2 if role.startswith("down") else 1  # pieces carry a leading [1] expert dim
+            raw = lambda x: x.view(torch.uint8) if x.dtype == torch.float8_e4m3fn else x  # noqa: E731
+            parts = [raw(r[key][role]) for r in ranks]
+            assert parts[0].shape[axis] * 2 == t.shape[axis], (key, role)
+            assert torch.equal(torch.cat(parts, dim=axis), raw(t)), (key, role)
 
 
 # ======================================================================================

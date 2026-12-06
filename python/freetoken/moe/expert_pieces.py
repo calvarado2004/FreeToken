@@ -142,6 +142,23 @@ def _bf16_pieces(model_path: str, config, spec, *, layers: Collection[int] | Non
     return stacked_expert_pieces(tensors, config, layers=layers)
 
 
+# gate/up and their block scales carry the intermediate dim on rows, down and its scales on columns
+_I_AXIS = {"gate": 0, "up": 0, "gate_scale": 0, "up_scale": 0, "down": 1, "down_scale": 1}
+
+
+def shard_expert_piece(role: str, t: torch.Tensor, *, rank: int, tp_size: int) -> torch.Tensor:
+    """This rank's contiguous block of the expert intermediate dim in one per-expert tensor
+    (block-fp8 codes or their block scales), in its own storage; roles with no I axis pass through."""
+    axis = _I_AXIS.get(role)
+    if tp_size == 1 or axis is None:
+        return t
+    total = t.shape[axis]
+    if total % tp_size:
+        raise ValueError(f"expert piece {role!r} has {total} entries on axis {axis}, not divisible by TP={tp_size}")
+    step = total // tp_size
+    return t.narrow(axis, rank * step, step).clone(memory_format=torch.contiguous_format)
+
+
 def per_expert_pieces(
     tensors: Iterable[tuple[str, torch.Tensor]],
     locate: Callable[[str], tuple[int, int, str] | None],
@@ -191,8 +208,13 @@ def iter_extra_layer_expert_pieces(model_path: str, prefix: str, locate: Callabl
         raise ValueError(f"{model_path}: the experts under {prefix}* use a format this reader does not support, e.g. {sorted(unknown)[:3]}")
     if not found:
         raise ValueError(f"{model_path} has no routed experts under {prefix}*")
+    from freetoken.distributed import get_tp_info
+
+    tp = get_tp_info()
     stacked = {role: (file, name) for name, (file, expert, role) in found.items() if expert is None}
     if stacked:
+        if tp.size > 1:
+            raise NotImplementedError(f"{model_path}: stacked bf16 experts under {prefix}* are not sharded for TP > 1")
         if missing := {"gate_up", "down"} - set(stacked):
             raise ValueError(f"{model_path}: stacked experts under {prefix}* lack {sorted(missing)}")
         piece = {}
@@ -204,7 +226,9 @@ def iter_extra_layer_expert_pieces(model_path: str, prefix: str, locate: Callabl
     def tensors():
         for file in dict.fromkeys(file for file, _, _ in found.values()):
             with safetensors.safe_open(file, framework="pt", device="cpu") as f:
-                yield from ((name, f.get_tensor(name)) for name, where in found.items() if where[0] == file)
+                for name, where in found.items():
+                    if where[0] == file:
+                        yield name, shard_expert_piece(where[2], f.get_tensor(name), rank=tp.rank, tp_size=tp.size)
 
     roles = {role for _, _, role in found.values()}
     return per_expert_pieces(tensors(), lambda name: (0, *found[name][1:]), tensors_per_expert=len(roles))

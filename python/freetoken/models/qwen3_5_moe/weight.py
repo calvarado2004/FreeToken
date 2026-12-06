@@ -378,13 +378,14 @@ def _moe_dims(model_config):
 
 def iter_expert_pieces(model_path, config, kind: QuantKind, *, layers=None, parallel: bool | None = False, workers: int = 8, chunk: int = 8 << 20):
     """Block-fp8 routed experts, one piece per expert: ``{gate, up, down}`` fp8 codes and their
-    ``_scale`` (block scale) companions, named as the checkpoint's dialect stores them. Other expert kinds use the generic readers."""
+    ``_scale`` (block scale) companions, named as the checkpoint's dialect stores them. Other expert kinds use the generic readers.
+    Under TP each piece is cut to this rank's block of the intermediate dim (whole 128-blocks; the kernel refuses any other split)."""
     if kind is not QuantKind.FP8_BLOCK:
         return None
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen3_5_moe fp8 expert banks support TP=1 only")
     from freetoken.models.weight import experts_scattered, iter_expert_tensors_parallel
-    from freetoken.moe.expert_pieces import per_expert_pieces
+    from freetoken.moe.expert_pieces import per_expert_pieces, shard_expert_piece
+
+    tp = get_tp_info()
 
     L, E, H, I, dense = _moe_dims(config)
     keep = None if layers is None else set(layers)
@@ -403,13 +404,18 @@ def iter_expert_pieces(model_path, config, kind: QuantKind, *, layers=None, para
             return None
         return li, int(m["expert"]), m["proj"] + suffix[m["kind"]]
 
+    def local(tensors):
+        for name, t in tensors:
+            where = locate(name)
+            yield name, t if where is None else shard_expert_piece(where[2], t, rank=tp.rank, tp_size=tp.size)
+
     if parallel is None:
         parallel = experts_scattered(model_path)
     if parallel:
         tensors = iter_expert_tensors_parallel(
             model_path, lambda n: locate(n) is not None, workers=workers, chunk=chunk
         )
-        return per_expert_pieces(tensors, locate, tensors_per_expert=6)
+        return per_expert_pieces(local(tensors), locate, tensors_per_expert=6)
 
     def _serial():
         reader = ShardReader(model_path, torch.device("cpu"))
@@ -424,7 +430,7 @@ def iter_expert_pieces(model_path, config, kind: QuantKind, *, layers=None, para
         finally:
             reader.close()
 
-    return per_expert_pieces(_serial(), locate, tensors_per_expert=6)
+    return per_expert_pieces(local(_serial()), locate, tensors_per_expert=6)
 
 
 def nvfp4_expert_spec(model_path: str, config) -> Nvfp4ExpertSourceSpec:

@@ -15,11 +15,14 @@
 # scale per 128x128 block, everything else bf16. Its 41 GB n-gram (PLE) table stays in the
 # checkpoint files and is read per request (--ple-backend disk), so it costs no VRAM or RAM.
 #
-# FreeToken loads Qwen4 at TP 1 only (qwen4_exp weight loading and its fp8 expert reader), which
-# is the shape it was built for: the dense weights, KV and a slice of the experts on one card
-# (GPU, default 0), every expert miss either fetched over PCIe or run by the CPU executor on the
-# card's NUMA node (--moe-strategy hybrid splits them by the measured bandwidths, see bench-bw).
-# SPECULATIVE_MTP=1 drafts with the checkpoint's MTP head.
+# TP 4 by default across the four A4000s: GDN and attention heads, the shared expert and every
+# routed expert's intermediate dim (one 128-block of 512 per rank) are split per rank; the 2 KV
+# heads are replicated across rank pairs. Each rank keeps a slice of every expert in its GPU cache
+# and runs misses on its NUMA node's CPU executor (--moe-strategy hybrid splits them by the measured
+# bandwidths, see bench-bw). Under TP the text model is served alone (--text-model-only): the
+# vision tower is not sharded. GPU pins the ranks to cards (comma-separated, entry i = rank i);
+# empty uses every card. TP_SIZE=1 serves one card with the vision tower and SPECULATIVE_MTP=1
+# (FreeToken drafts at TP 1 only).
 
 set -uo pipefail
 
@@ -32,8 +35,8 @@ PORT="${PORT:-8081}"
 SSL_CERTFILE="${SSL_CERTFILE:-/etc/ssl/levelg.io/fullchain.pem}"
 SSL_KEYFILE="${SSL_KEYFILE:-/etc/ssl/levelg.io/privkey.pem}"
 TLS_SERVER_NAME="${TLS_SERVER_NAME:-lenovo-thinkstation.levelg.io}"
-TP_SIZE="${TP_SIZE:-1}"
-GPU="${GPU:-0}"
+TP_SIZE="${TP_SIZE:-4}"
+GPU="${GPU:-}"
 MEMORY_RATIO="${MEMORY_RATIO:-0.88}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-4096}"
@@ -42,7 +45,7 @@ MOE_STRATEGY="${MOE_STRATEGY:-hybrid}"
 MOE_CACHE_SIZE="${MOE_CACHE_SIZE:-}"
 NUM_PAGES="${NUM_PAGES:-}"
 # ~20 KB of bf16 KV per token over the 10 full-attention layers: 64K tokens is ~1.3 GB of the card.
-KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS:-65536}"
+KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS:-262144}"
 # Ampere has no FP8 tensor cores: the indexer keys and KV stay bf16.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"
@@ -86,13 +89,19 @@ service_pids() {
 
 # The ft serve argv for the current settings, in SERVE_CMD. Refuses settings FreeToken cannot load.
 build_serve_cmd() {
-    [ "$TP_SIZE" = "1" ] || die "TP_SIZE=$TP_SIZE: FreeToken loads Qwen4 at TP 1 only; pick the card with GPU instead"
+    case "$TP_SIZE" in 1|2|4) ;; *) die "TP_SIZE=$TP_SIZE: Qwen4's 16 GDN key heads and 512-wide experts split over 1, 2 or 4 ranks" ;; esac
+    if [ "$TP_SIZE" != "1" ] && [ "$SPECULATIVE_MTP" = "1" ]; then
+        die "SPECULATIVE_MTP=1 needs TP_SIZE=1: FreeToken refuses speculative decoding under tensor parallelism"
+    fi
     local spec=()
     [ "$SPECULATIVE_MTP" = "1" ] && spec=(--speculative-algorithm mtp --speculative-num-steps "$SPECULATIVE_NUM_STEPS")
     local cache_geometry=()
     [ -n "$MOE_CACHE_SIZE" ] && cache_geometry+=(--moe-cache-size "$MOE_CACHE_SIZE")
     [ -n "$NUM_PAGES" ] && cache_geometry+=(--num-pages "$NUM_PAGES")
     [ -n "$KV_RESERVE_TOKENS" ] && cache_geometry+=(--kv-reserve-tokens "$KV_RESERVE_TOKENS")
+    local placement=()
+    [ -n "$GPU" ] && placement+=(--gpu "$GPU")
+    [ "$TP_SIZE" != "1" ] && placement+=(--text-model-only)
     SERVE_CMD=(
         "$FT" serve
         --model "$MODEL"
@@ -101,7 +110,7 @@ build_serve_cmd() {
         --ssl-certfile "$SSL_CERTFILE"
         --ssl-keyfile "$SSL_KEYFILE"
         --tensor-parallel-size "$TP_SIZE"
-        --gpu "$GPU"
+        ${placement[@]+"${placement[@]}"}
         --dtype bfloat16
         --memory-ratio "$MEMORY_RATIO"
         --max-running-requests "$MAX_RUNNING_REQUESTS"
@@ -145,7 +154,7 @@ cmd_start() {
     done
     [ "$waited" -gt 0 ] && echo " ok"
 
-    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (GPU $GPU, moe $MOE_STRATEGY, memory-ratio $MEMORY_RATIO$([ "$SPECULATIVE_MTP" = "1" ] && echo ", MTP x$SPECULATIVE_NUM_STEPS"))"
+    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (TP $TP_SIZE${GPU:+ on GPU $GPU}, moe $MOE_STRATEGY, memory-ratio $MEMORY_RATIO$([ "$SPECULATIVE_MTP" = "1" ] && echo ", MTP x$SPECULATIVE_NUM_STEPS"))"
     : > "$LOG"
     cd "$FT_DIR" || die "cannot cd to $FT_DIR"
     if [ "$LOG_TO_STDOUT" = "1" ]; then

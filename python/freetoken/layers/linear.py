@@ -157,6 +157,9 @@ class LinearOProj(_LinearTPImpl):
 
 
 class LinearRowParallel(_LinearTPImpl):
+    # a caller that sums this partial with another rank-partial clears it and all-reduces the sum once
+    reduce_results = True
+
     def __init__(
         self,
         input_size: int,
@@ -178,6 +181,6 @@ class LinearRowParallel(_LinearTPImpl):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x)
-        if self._tp_size > 1:
+        if self._tp_size > 1 and self.reduce_results:
             y = self._comm.all_reduce(y)
         return y

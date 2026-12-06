@@ -1,5 +1,5 @@
 [Unit]
-Description=FreeToken Qwen4-35B-A3B FP8B on one RTX A4000 + NUMA CPU experts
+Description=FreeToken Qwen4-35B-A3B FP8B, TP 4 over the RTX A4000s + NUMA CPU experts
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh
@@ -28,12 +28,11 @@ Environment="CUDA_DEVICE_ORDER=PCI_BUS_ID"
 Environment="CC=/usr/bin/gcc-15"
 Environment="CXX=/usr/bin/g++-15"
 Environment="CUDAHOSTCXX=/usr/bin/g++-15"
-Environment="TP_SIZE=1"
-Environment="GPU=0"
+Environment="TP_SIZE=4"
 Environment="MOE_STRATEGY=hybrid"
 Environment="MEMORY_RATIO=0.88"
 Environment="MAX_RUNNING_REQUESTS=4"
-Environment="KV_RESERVE_TOKENS=65536"
+Environment="KV_RESERVE_TOKENS=262144"
 Environment="FREETOKEN_LOG_TO_STDOUT=1"
 
 ExecStart=/usr/bin/bash /home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh start

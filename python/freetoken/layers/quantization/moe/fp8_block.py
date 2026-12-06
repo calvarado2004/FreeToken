@@ -23,9 +23,11 @@ class TritonFp8BlockMoEKernel(MoEKernel):
     supports_inactive_slots = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
-        reason = self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
+        reason = self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False)
         if reason:
             return reason
+        if cfg.tp_size > 1 and (cfg.intermediate % cfg.tp_size or cfg.local_intermediate % BLOCK):
+            return f"TP={cfg.tp_size} leaves {cfg.intermediate / cfg.tp_size:g} of the expert intermediate; needs whole {BLOCK}-wide blocks"
         if cfg.scheme is not None and fp8_block_size(cfg.scheme) != BLOCK:
             return f"fp8 block MoE kernel serves {BLOCK}x{BLOCK} expert blocks only"
         reason = gated_epilogue_reason(cfg)
@@ -36,7 +38,8 @@ class TritonFp8BlockMoEKernel(MoEKernel):
         return None
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        i, h, b = cfg.intermediate, cfg.hidden, BLOCK
+        # rank-local on I, full on H: each rank holds its block of the intermediate dim (whole 128-blocks, so the scale grid cuts cleanly)
+        i, h, b = cfg.local_intermediate, cfg.hidden, BLOCK
         return {
             "gate_up": BankSpec((2 * i, h), FP8),
             "gate_up_scale": BankSpec((2 * i // b, _pad_scale(2 * i // b, h // b)), torch.bfloat16),

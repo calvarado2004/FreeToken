@@ -67,24 +67,29 @@ def _parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespa
     return parser.parse_args(argv)
 
 
-def test_default_command_is_one_card_hybrid_with_the_table_on_disk(server_parser):
-    ns = _parse(server_parser, _argv())
-    assert _get(server_parser, ns, "--tensor-parallel-size") == 1
+def test_default_command_is_tp4_hybrid_text_only_with_the_table_on_disk(server_parser):
+    argv = _argv()
+    ns = _parse(server_parser, argv)
+    assert _get(server_parser, ns, "--tensor-parallel-size") == 4
+    assert "--gpu" not in argv, "TP 4 takes every card unless GPU pins them"
+    assert _get(server_parser, ns, "--text-model-only"), "qwen4_exp does not shard the vision tower"
     assert _get(server_parser, ns, "--moe-strategy") == "hybrid"
     assert _get(server_parser, ns, "--ple-backend") == "disk"
-    assert _get(server_parser, ns, "--kv-reserve-tokens") == 65536
+    assert _get(server_parser, ns, "--kv-reserve-tokens") == 262144
     assert _get(server_parser, ns, "--ssl-certfile") and _get(server_parser, ns, "--ssl-keyfile")
     assert _get(server_parser, ns, "--model").endswith("/models/Qwen4-35B-A3B-FP8B")
 
 
-def test_mtp_drafting_command_parses(server_parser):
-    ns = _parse(server_parser, _argv(SPECULATIVE_MTP="1", SPECULATIVE_NUM_STEPS="2"))
+def test_one_card_mtp_drafting_command_parses(server_parser):
+    argv = _argv(TP_SIZE="1", GPU="0", SPECULATIVE_MTP="1", SPECULATIVE_NUM_STEPS="2")
+    ns = _parse(server_parser, argv)
+    assert "--text-model-only" not in argv, "one card keeps the vision tower"
     assert _get(server_parser, ns, "--speculative-algorithm") == "mtp"
     assert _get(server_parser, ns, "--speculative-num-steps") == 2
 
 
 def test_every_operator_override_still_parses(server_parser):
-    argv = _argv(GPU="2", MOE_CACHE_SIZE="64", NUM_PAGES="512", KV_RESERVE_TOKENS="32768",
+    argv = _argv(GPU="3,2,1,0", MOE_CACHE_SIZE="64", NUM_PAGES="512", KV_RESERVE_TOKENS="32768",
                  MOE_STRATEGY="offload", EXPERT_LOAD="serial", MEMORY_RATIO="0.8", MAX_RUNNING_REQUESTS="1")
     ns = _parse(server_parser, argv)
     assert _get(server_parser, ns, "--moe-cache-size") == 64
@@ -98,13 +103,21 @@ def test_unset_optional_knobs_emit_nothing():
         assert flag not in argv
 
 
-@pytest.mark.parametrize("tp", ["2", "4"])
-def test_tensor_parallel_is_refused_before_anything_starts(tp):
-    """qwen4_exp loads at TP 1 only (tests/models/qwen4_exp/test_fp8_block_experts.py pins that guard)."""
+@pytest.mark.parametrize("tp", ["1", "2", "4"])
+def test_every_supported_tp_size_parses(server_parser, tp):
+    ns = _parse(server_parser, _argv(TP_SIZE=tp))
+    assert _get(server_parser, ns, "--tensor-parallel-size") == int(tp)
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"TP_SIZE": "8"}, "split over 1, 2 or 4 ranks"),  # 512 / 8 is not a whole fp8 block
+    ({"TP_SIZE": "4", "SPECULATIVE_MTP": "1"}, "needs TP_SIZE=1"),
+])
+def test_settings_freetoken_cannot_serve_are_refused_before_anything_starts(env, message):
     for command in ("print-cmd", "start"):
-        out = _run({"TP_SIZE": tp}, command)
+        out = _run(env, command)
         assert out.returncode != 0
-        assert "TP 1 only" in out.stderr
+        assert message in out.stderr
 
 
 def _unit() -> tuple[dict[str, str], dict[str, list[str]]]:
@@ -139,5 +152,5 @@ def test_unit_runs_this_launcher_from_its_own_checkout():
 def test_unit_settings_produce_a_command_ft_serve_accepts(server_parser):
     env, _keys = _unit()
     ns = _parse(server_parser, _argv(**env))
-    assert _get(server_parser, ns, "--tensor-parallel-size") == 1
+    assert _get(server_parser, ns, "--tensor-parallel-size") == 4
     assert _get(server_parser, ns, "--model") == env["MODEL"]
