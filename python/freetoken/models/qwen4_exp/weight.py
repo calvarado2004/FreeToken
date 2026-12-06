@@ -31,7 +31,7 @@ from freetoken.models.nvfp4_banks import (
 from freetoken.layers.quantization import QuantConfig, QuantKind, QuantScheme, get_quant_config
 from freetoken.models.register import get_model_spec
 from freetoken.moe.host_banks import HostBank, read_range_into
-from freetoken.utils import cached_load_hf_config, download_hf_weight
+from freetoken.utils import cached_load_hf_config, div_ceil, div_even, download_hf_weight
 from freetoken.utils.progress import byte_bar
 from tqdm import tqdm
 
@@ -113,6 +113,118 @@ def _per_row_scale(scale: torch.Tensor, rows: int) -> torch.Tensor:
     if flat.numel() != rows:
         raise ValueError(f"scale has {flat.numel()} elements for a weight with {rows} output rows (shape {tuple(scale.shape)}); expected 1 or {rows}")
     return flat.contiguous()
+
+
+def _tp_slicer(hf_config):
+    """``name -> this rank's tensor`` for TP > 1, or None at TP=1.
+
+    Cuts each checkpoint tensor BEFORE the reader fuses parts, so every fused buffer is
+    rank-major within each segment, the order the modules' splits read:
+
+    * attention: ``q_proj`` rows by head (each head's q|gate rows travel together), ``k_proj`` /
+      ``v_proj`` to the KV head this rank's q heads group under (replicated when tp > num_kv),
+      ``o_proj`` columns;
+    * Gated DeltaNet: ``in_proj_qkv`` and ``conv1d`` cut q, k and v separately, ``in_proj_z`` /
+      ``in_proj_b`` / ``in_proj_a`` / ``A_log`` / ``dt_bias`` by value head, ``out_proj`` columns;
+    * shared expert: gate/up rows, down columns; embeddings and ``lm_head`` by vocab row;
+    * vision tower (``visual.*``): the fused ``attn.qkv`` weight and bias cut q, k and v by head,
+      ``linear_fc1`` (blocks and merger) rows, ``attn.proj`` / ``linear_fc2`` weight columns. Their
+      biases are added on every rank before the all-reduce, so rank 0 keeps them and the others
+      hold zeros: the sum carries each bias exactly once.
+
+    Everything else (norms, router, shared-expert gate, indexer, hyper-connections, PLE, patch and
+    position embeddings) is replicated.
+    """
+    tp = get_tp_info()
+    if tp.size == 1:
+        return None
+    text = getattr(hf_config, "text_config", None) or hf_config
+    key_dim = text.linear_num_key_heads * text.linear_key_head_dim
+    value_dim = text.linear_num_value_heads * text.linear_value_head_dim
+    num_kv = text.num_key_value_heads
+
+    def rows(t: torch.Tensor) -> torch.Tensor:
+        step = div_even(t.shape[0], tp.size)
+        return t.narrow(0, tp.rank * step, step)
+
+    def cols(t: torch.Tensor) -> torch.Tensor:
+        step = div_even(t.shape[1], tp.size)
+        return t.narrow(1, tp.rank * step, step)
+
+    def qkv(t: torch.Tensor) -> torch.Tensor:
+        if t.shape[0] != 2 * key_dim + value_dim:
+            raise ValueError(f"GDN q|k|v tensor has {t.shape[0]} rows, expected {2 * key_dim + value_dim}")
+        return torch.cat([rows(part) for part in t.split([key_dim, key_dim, value_dim], dim=0)], dim=0)
+
+    def kv_head(t: torch.Tensor) -> torch.Tensor:
+        if num_kv >= tp.size:
+            return rows(t)
+        head_dim = div_even(t.shape[0], num_kv)
+        return t.narrow(0, tp.rank * num_kv // tp.size * head_dim, head_dim)
+
+    def vocab(t: torch.Tensor) -> torch.Tensor:
+        per = div_ceil(t.shape[0], tp.size)
+        lo = tp.rank * per
+        return t[lo:min(lo + per, t.shape[0])]
+
+    def vision_qkv(t: torch.Tensor) -> torch.Tensor:
+        # q|k|v stacked, each [num_heads * head_dim] rows (the tower reads them as view(S, 3, heads, head_dim))
+        return torch.cat([rows(part) for part in t.chunk(3, dim=0)], dim=0)
+
+    def rank0_bias(t: torch.Tensor) -> torch.Tensor:
+        return t if tp.rank == 0 else torch.zeros_like(t)
+
+    vision_rules = (
+        (".attn.qkv.weight", vision_qkv),
+        (".attn.qkv.bias", vision_qkv),
+        (".attn.proj.weight", cols),
+        (".attn.proj.bias", rank0_bias),
+        (".linear_fc1.weight", rows),
+        (".linear_fc1.bias", rows),
+        (".linear_fc2.weight", cols),
+        (".linear_fc2.bias", rank0_bias),
+    )
+
+    rules = (
+        (".self_attn.q_proj.weight", rows),
+        (".self_attn.k_proj.weight", kv_head),
+        (".self_attn.v_proj.weight", kv_head),
+        (".self_attn.o_proj.weight", cols),
+        (".linear_attn.in_proj_qkv.weight", qkv),
+        (".linear_attn.conv1d.weight", qkv),
+        (".linear_attn.in_proj_z.weight", rows),
+        (".linear_attn.in_proj_b.weight", rows),
+        (".linear_attn.in_proj_a.weight", rows),
+        (".linear_attn.A_log", rows),
+        (".linear_attn.dt_bias", rows),
+        (".linear_attn.out_proj.weight", cols),
+        (".shared_expert.gate_proj.weight", rows),
+        (".shared_expert.up_proj.weight", rows),
+        (".shared_expert.down_proj.weight", cols),
+        ("embed_tokens.weight", vocab),
+        ("lm_head.weight", vocab),
+    )
+    # modules whose weight is cut here: any other tensor of theirs (a block scale) would need its own cut
+    sharded_modules = tuple(suffix.rpartition(".")[0] for suffix, _ in rules if suffix.endswith(".weight"))
+
+    def slice_(name: str, t: torch.Tensor) -> torch.Tensor:
+        if name.startswith(VISION_KEY_PREFIXES):
+            for suffix, fn in vision_rules:
+                if name.endswith(suffix):
+                    if t.dtype in _QUANT_DTYPES:
+                        raise NotImplementedError(f"{name}: a quantized vision tower is not sharded for TP > 1")
+                    return fn(t).clone(memory_format=torch.contiguous_format)
+            return t
+        for suffix, fn in rules:
+            if name.endswith(suffix):
+                if t.dtype in _QUANT_DTYPES:
+                    raise NotImplementedError(f"{name}: quantized dense projections are not sharded for TP > 1; quantize only the routed experts")
+                return fn(t).clone(memory_format=torch.contiguous_format)
+        if name.rpartition(".")[0].endswith(sharded_modules):
+            raise NotImplementedError(f"{name}: quantized dense projections are not sharded for TP > 1; quantize only the routed experts")
+        return t
+
+    return slice_
 
 
 class _DenseReader:
@@ -267,9 +379,8 @@ def iter_weights(
     Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``.
     ``include_moe_experts`` yields a bf16 checkpoint's stacked ``experts.{gate_up_proj,down_proj}`` as stored; block-fp8 and NVFP4 experts come from the expert-bank reader.
     """
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen4_exp weight loading supports TP=1 only")
     hf_config = cached_load_hf_config(model_path)
+    tp_slice = _tp_slicer(hf_config)
     stacked = include_moe_experts and parse_config(hf_config).expert_quant == "none"
     if not include_non_moe and not stacked:
         return
@@ -288,11 +399,15 @@ def iter_weights(
                     continue
                 if _STACKED_EXPERT_RE.match(name):
                     if stacked:
+                        if tp_slice is not None:
+                            raise NotImplementedError("qwen4_exp bf16 stacked experts are not sharded for TP > 1; quantize the routed experts to FP8_BLOCK")
                         yield name, f.get_tensor(raw_name)
                     continue
                 if not include_non_moe or not include_vision and name.startswith(VISION_KEY_PREFIXES):
                     continue
                 tensor = f.get_tensor(raw_name)
+                if tp_slice is not None:
+                    tensor = tp_slice(name, tensor)
                 emitted = None if name.startswith(VISION_KEY_PREFIXES) else reader.add(name, tensor)
                 if emitted is None:
                     yield name, tensor
@@ -307,13 +422,32 @@ def iter_weights(
 
 # routed experts: expert_pieces.iter_extra_layer_expert_pieces
 _MTP_EXPERTS_PREFIX = "mtp.layers.0.mlp.experts."
-_MTP_EXPERT_RE = re.compile(re.escape(_MTP_EXPERTS_PREFIX) + r"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)|(?P<stacked>gate_up|down)_proj)$")
+
+
+def _mtp_expert_re(scale: str) -> re.Pattern[str]:
+    """Per-expert projections with their block-fp8 scale (``scale``: the dialect's stored name), or the stacked bf16 pair."""
+    return re.compile(
+        re.escape(_MTP_EXPERTS_PREFIX)
+        + rf"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|{re.escape(scale)})|(?P<stacked>gate_up|down)_proj)$"
+    )
+
+
+def _mtp_expert_scale_name() -> str:
+    """The block-fp8 scale tensor's stored name: ``weight_scale_inv`` (official FP8) or ``weight_scale`` (llm-compressor)."""
+    quant = get_quant_config()
+    if quant is None or QuantKind.FP8_BLOCK not in quant.STORAGE:
+        return "weight_scale_inv"
+    return quant.stored_tensors(QuantKind.FP8_BLOCK)["weight_scale_inv"].name
+
+
+_MTP_EXPERT_RE = _mtp_expert_re("weight_scale_inv")
 
 
 def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
     """The ``mtp.*`` head but its routed experts, named as Qwen4ExpMTPDraft names it and fused like the target's dense weights."""
     hf_config = cached_load_hf_config(model_path)
     reader = _DenseReader(get_quant_config(), get_model_spec(hf_config.architectures[0]).packed_modules_mapping)
+    tp_slice = _tp_slicer(hf_config)  # the head's decoder layer is sharded like the target's
     seen = False
     for file in iter_weight_files(model_path):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
@@ -324,6 +458,8 @@ def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[st
                 if raw_name.startswith(_MTP_EXPERTS_PREFIX):
                     continue
                 tensor = f.get_tensor(raw_name)
+                if tp_slice is not None:
+                    tensor = tp_slice(raw_name, tensor)
                 emitted = reader.add(raw_name, tensor)
                 if emitted is None:
                     yield raw_name[len("mtp."):], tensor
@@ -339,25 +475,30 @@ def iter_mtp_expert_pieces(model_path: str):
     """The MTP head's routed experts: the stacked bf16 pair, or per-expert projections with their block-fp8 scales."""
     from freetoken.moe.expert_pieces import iter_extra_layer_expert_pieces
 
+    scale = _mtp_expert_scale_name()
+    key_re = _mtp_expert_re(scale)
+
     def locate(name: str):
-        m = _MTP_EXPERT_RE.match(name)
+        m = key_re.match(name)
         if m is None:
             return None
         if m["stacked"]:
             return None, m["stacked"]
-        return int(m["expert"]), m["proj"] + ("_scale" if m["kind"] == "weight_scale_inv" else "")
+        return int(m["expert"]), m["proj"] + ("_scale" if m["kind"] == scale else "")
 
     return iter_extra_layer_expert_pieces(model_path, _MTP_EXPERTS_PREFIX, locate)
 
 
 def iter_vision_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
-    """The vision tower alone, named as iter_weights names it."""
+    """The vision tower alone, named and cut for this rank as iter_weights names and cuts it."""
+    tp_slice = _tp_slicer(cached_load_hf_config(model_path))
     for file in iter_weight_files(model_path):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in f.keys():
                 name = _rename(raw_name)
                 if name is not None and name.startswith(VISION_KEY_PREFIXES):
-                    yield name, f.get_tensor(raw_name)
+                    tensor = f.get_tensor(raw_name)
+                    yield name, tensor if tp_slice is None else tp_slice(name, tensor)
 
 
 # ======================================================================================

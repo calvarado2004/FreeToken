@@ -89,7 +89,8 @@ class MoELayer(BaseOP):
         self.quant_method.finalize(self)
 
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.tp_size > 1:
+        # reduce_results=False: the caller adds a rank-partial branch (a shared expert) and all-reduces the sum once
+        if self.tp_size > 1 and getattr(self, "reduce_results", True):
             return self._comm.all_reduce(hidden_states)
         return hidden_states
 
