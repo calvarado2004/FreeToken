@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end check of the Qwen4 FP8-block pipeline in minutes, before the hour-long real run:
-#   1. quantize a tiny random-init copy of the model (2 layers, 4 experts, real hidden and expert
+#   1. quantize a tiny random-init copy of the model (3 layers, 4 experts, real hidden and expert
 #      sizes, MTP head, 128-shard n-gram table) with scripts/quantize_qwen4_fp8block.py --tiny,
 #      in the llm-compressor venv;
 #   2. run FreeToken's checkpoint contract tests on the output against its bf16 source, in
 #      FreeToken's venv (tests/models/qwen4_exp/test_fp8_block_experts.py).
-# Only the bf16 snapshot's config and tokenizer files are read, so it runs mid-download.
+# Reads the bf16 snapshot's config, tokenizer and MTP head only.
 #
 #   scripts/qwen4_quant_smoke.sh BF16_SNAPSHOT_DIR [WORK_DIR]
 set -euo pipefail

@@ -13,7 +13,7 @@ select exactly the modules FreeToken reads as FP8-block experts).
 
     python scripts/quantize_qwen4_fp8block.py --model BF16_DIR --out OUT_DIR --offload-folder TMP
     python scripts/quantize_qwen4_fp8block.py --tiny --model BF16_DIR --out OUT_DIR --offload-folder TMP
-        (--tiny: a randomly initialised 2-layer model from the real config, for a smoke test)
+        (--tiny: a randomly initialised 3-layer model from the real config, for a smoke test)
 """
 
 from __future__ import annotations
@@ -36,19 +36,22 @@ IGNORE = ["lm_head"]
 
 
 def _tiny_model_dir(model: str, out: str) -> str:
-    """A 2-layer random-init copy of ``model``'s architecture with 4 experts, for smoke tests."""
+    """A 3-layer random-init copy of ``model``'s architecture with 4 experts, for smoke tests."""
     import torch
     from transformers import AutoConfig, Qwen4MoeForConditionalGeneration
 
     config = AutoConfig.from_pretrained(model, trust_remote_code=True)
     text = config.text_config
     layer_types = list(text.layer_types)
-    # keep one linear-attention layer that carries the PLE and one sparse-attention layer
-    # (transformers loads the checkpoint's "full_attention" as "indexed_attention")
+    # keep the real PLE layer id: the MTP head reads the same ple_layer_ids (one-indexed), so moving it
+    # to 1 would give the head a PLE block the checkpoint does not have. Two linear-attention layers
+    # (the second carries the PLE, as in the release) and one sparse-attention layer
+    # (transformers loads the checkpoint's "full_attention" as "indexed_attention").
     sparse = "indexed_attention" if "indexed_attention" in layer_types else "full_attention"
-    keep = [layer_types.index("linear_attention"), layer_types.index(sparse)]
-    text.layer_types = [layer_types[i] for i in sorted(keep)]
-    text.num_hidden_layers = 2
+    linear = [i for i, t in enumerate(layer_types) if t == "linear_attention"][:2]
+    keep = sorted(linear + [layer_types.index(sparse)])
+    text.layer_types = [layer_types[i] for i in keep]
+    text.num_hidden_layers = len(keep)
     text.num_experts = 4
     text.num_experts_per_tok = 2
     # hidden_size and moe_intermediate_size stay real, so the expert FP8 block grid is the real one.
@@ -56,7 +59,10 @@ def _tiny_model_dir(model: str, out: str) -> str:
     if getattr(text, "ngram_vocab_size_base", None):
         text.ngram_vocab_size_base = 65536
     if getattr(text, "ple_layer_ids", None):
-        text.ple_layer_ids = [1 + text.layer_types.index("linear_attention")]  # one-indexed
+        ple = [i for i in text.ple_layer_ids if i <= len(keep)]
+        if not ple or any(text.layer_types[i - 1] != "linear_attention" for i in ple):
+            raise SystemExit(f"the tiny model cannot keep the PLE layers {text.ple_layer_ids} on its linear-attention layers")
+        text.ple_layer_ids = ple
     if getattr(text, "mtp_num_hidden_layers", None):
         text.mtp_num_hidden_layers = 1
     if hasattr(config, "vision_config") and config.vision_config is not None:
