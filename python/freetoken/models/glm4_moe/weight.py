@@ -11,14 +11,11 @@ from freetoken.distributed import get_tp_info
 from freetoken.models.loader import drop_page_cache
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
-    load_nvfp4_expert_source_banks,
 )
 from freetoken.utils import cached_load_hf_config, download_hf_weight
 from tqdm import tqdm
 
 from .config import parse_config
-from .df11_embedding import compress_df11_embedding
-from .df11_linear import compress_df11_weight
 
 # routed experts go to the offload cache, not the dense model.
 _ROUTED_EXPERT_RE = re.compile(r"\.mlp\.experts\.\d+\.")
@@ -79,29 +76,17 @@ def _iter_nvfp4_resident(
     """Yield native NVFP4 buffers for an always-resident Linear.
 
     ``weight`` (packed fp4) + ``weight_scale`` (fp8 block scale) verbatim; per-tensor
-    ``weight_scale_2`` broadcast to per-row fp16 ``weight_global`` as LinearNVFP4 /
-    dequant_nvfp4 expect. lossless vs checkpoint; same dequant math as routed experts.
+    ``weight_scale_2`` broadcast to per-row fp32 ``weight_global`` as the NVFP4 linear
+    method / dequant_nvfp4 expect. lossless vs checkpoint; same dequant math as routed experts.
     """
     packed = reader.get(f"{src_prefix}.weight")  # [OUT, IN//2] uint8
     scale = reader.get(f"{src_prefix}.weight_scale")  # [OUT, IN//16] fp8-e4m3
-    g = reader.get(f"{src_prefix}.weight_scale_2").reshape(()).to(torch.float16)  # scalar
+    g = reader.get(f"{src_prefix}.weight_scale_2").reshape(()).to(torch.float32)  # scalar
     yield f"{dst_prefix}.weight", packed
     yield f"{dst_prefix}.weight_scale", scale
     yield f"{dst_prefix}.weight_global", g.expand(packed.shape[0]).contiguous()
-
-
-def _iter_attn_df11(
-    reader: _ShardReader, prefix: str, device: torch.device
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield DF11 buffers for an attention projection from its bf16 checkpoint weight.
-
-    qkvo are bf16 in the checkpoint; DF11 compresses them losslessly (~10.7 bits/weight) to
-    fit a 32 GB VRAM target, decoding bit-for-bit.
-    """
-    w = reader.get(f"{prefix}.weight").to(torch.bfloat16)
-    bundle = compress_df11_weight(w)
-    for name in ("low8", "bitstream", "chunk_start", "lut"):
-        yield f"{prefix}.{name}", bundle[name]
+    if reader.has(f"{src_prefix}.input_scale"):
+        yield f"{dst_prefix}.input_scale", reader.get(f"{src_prefix}.input_scale").reshape(()).to(torch.float32)
 
 
 def iter_weights(
@@ -113,16 +98,15 @@ def iter_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield the resident (non routed-expert) weights for GLM-4 MoE.
 
-    - qkvo: lossless DF11 (+ bf16 .bias) so the ~25GB of bf16 attention fits a 32 GB VRAM target.
+    - qkvo (+ bias), embedding, router gate, norms, lm_head: bf16 as stored; the router's
+      e_score_correction_bias in fp32.
     - leading dense MLP layers + each MoE layer's shared expert: native NVFP4 (dequant in
       forward), faithful and smallest footprint.
-    - embedding: row-contiguous DF11, decode only looked-up rows. router gate (+
-      e_score_correction_bias), norms, lm_head pass through.
     - MTP layer (index num_layers) and routed experts are skipped.
     """
     assert not include_moe_experts, (
         "GLM-4 MoE stores experts as NVFP4 and only supports the offload backend; experts "
-        "are loaded into the offload cache via load_nvfp4_expert_sources()."
+        "are loaded into the offload cache from their NVFP4 pieces."
     )
     assert include_non_moe
     config = parse_config(cached_load_hf_config(model_path))
@@ -139,15 +123,13 @@ def iter_weights(
 
 
 def _iter_resident_weights(reader, config, primary) -> Iterator[tuple[str, torch.Tensor]]:
-    device = reader._device
     L = config.num_layers
     dense = config.first_k_dense_replace
 
     for layer in tqdm(range(L), desc="Loading GLM dense weights", disable=not primary):
         a = f"model.layers.{layer}.self_attn"
-        # DF11 projections (+ qkv bias, bias-free o_proj).
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            yield from _iter_attn_df11(reader, f"{a}.{proj}", device)
+            yield f"{a}.{proj}.weight", reader.get(f"{a}.{proj}.weight").to(torch.bfloat16)
             bias_name = f"{a}.{proj}.bias"
             if reader.has(bias_name):
                 yield bias_name, reader.get(bias_name).to(torch.bfloat16)
@@ -167,63 +149,26 @@ def _iter_resident_weights(reader, config, primary) -> Iterator[tuple[str, torch
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 yield from _iter_nvfp4_resident(reader, f"{m}.{proj}", f"{m}.{proj}")
         else:
-            # router (bf16 gate + fp32 selection bias -> bf16) and shared expert.
+            # router (bf16 gate + fp32 selection bias) and shared expert.
             yield f"{m}.gate.weight", reader.get(f"{m}.gate.weight")
             yield (
                 f"{m}.e_score_correction_bias",
-                reader.get(f"{m}.gate.e_score_correction_bias").to(torch.bfloat16),
+                reader.get(f"{m}.gate.e_score_correction_bias").to(torch.float32),
             )
             s = f"{m}.shared_experts"
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 yield from _iter_nvfp4_resident(reader, f"{s}.{proj}", f"{s}.{proj}")
 
-    # bf16 embedding -> row-contiguous DF11 (~30% smaller), decode only looked-up rows.
-    embed = reader.get("model.embed_tokens.weight").to(torch.bfloat16)
-    for name, buf in compress_df11_embedding(embed).items():
-        yield f"model.embed_tokens.{name}", buf
-    del embed
+    yield "model.embed_tokens.weight", reader.get("model.embed_tokens.weight").to(torch.bfloat16)
     yield "model.norm.weight", reader.get("model.norm.weight")
-    # lm_head stays bf16: full-vocab matmul needs a decode scratch as big as the weight, so
-    # DF11 nets no savings (unlike the gathered embedding lookup).
     yield "lm_head.weight", reader.get("lm_head.weight")
 
 
 # --------------------------------------------------------------------------------------
 # Routed expert host banks (NVFP4) for the offload cache.
 # --------------------------------------------------------------------------------------
-def load_nvfp4_expert_sources(model_path: str, config, *, layer_sink=None) -> dict[str, torch.Tensor]:
-    """Build the pinned CPU NVFP4 banks for GLM-4's routed experts.
-
-    experts exist only for layers [first_k_dense_replace, num_layers) and pack by MoE layer
-    index (layer - first_k_dense_replace) so banks have no holes for leading dense layers.
-    MTP layer excluded.
-    """
-    return load_nvfp4_expert_source_banks(
-        model_path,
-        config,
-        _NVFP4_SOURCE_SPEC,
-        drop_page_cache=drop_page_cache,
-        primary=get_tp_info().is_primary(),
-        layer_sink=layer_sink,
-    )
+def nvfp4_expert_spec(model_path: str, config):
+    return _NVFP4_SOURCE_SPEC
 
 
-def load_nvfp4_expert_sources_parallel(
-    model_path: str, config, *, workers: int = 8, chunk: int = 8 << 20, layer_sink=None
-):
-    """parallel: same NVFP4 source banks via the common chunked multi-threaded O_DIRECT reader."""
-    from freetoken.models.nvfp4_banks import load_nvfp4_expert_source_banks_parallel
-
-    return load_nvfp4_expert_source_banks_parallel(
-        model_path,
-        config,
-        _NVFP4_SOURCE_SPEC,
-        drop_page_cache=drop_page_cache,
-        primary=get_tp_info().is_primary(),
-        workers=workers,
-        chunk=chunk,
-        layer_sink=layer_sink,
-    )
-
-
-__all__ = ["iter_weights", "load_nvfp4_expert_sources", "load_nvfp4_expert_sources_parallel"]
+__all__ = ["iter_weights", "nvfp4_expert_spec"]

@@ -131,7 +131,7 @@ class DetokenizeManager:
                     sent_offset=0,
                 )
             s = self.decode_map[msg.uid]
-            tokens = msg.token_ids if msg.token_ids is not None else [msg.next_token]
+            tokens = msg.next_tokens
             output_str = s.decoded_str
             for pos, token in enumerate(tokens):
                 final_eos = (

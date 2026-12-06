@@ -12,6 +12,8 @@ class SchedulerStatusReporter:
     log: Callable[[str], None]
     clock: Callable[[], float] = time.perf_counter
     decode_log_interval: int = 40
+    # --moe-collect-stats: one more line per decode log line (the stats since the previous one), or None to skip
+    moe_stats: Callable[[], str | None] | None = None
     _last_prefill_time: float = field(init=False)
     _last_decode_time: float = field(init=False)
     _decode_forward_count: int = field(default=0, init=False)
@@ -21,6 +23,11 @@ class SchedulerStatusReporter:
     # drafter from a cheap one that is always rejected.
     _spec_accepted: int = field(default=0, init=False)
     _spec_drafted: int = field(default=0, init=False)
+    # speculative steps since the last decode log: requests stepped and tokens they committed
+    _spec_req_steps: int = field(default=0, init=False)
+    _spec_tokens: int = field(default=0, init=False)
+    # the same since the last take_spec_counts(), which the decode log leaves alone
+    _spec_counts: tuple[int, int] = field(default=(0, 0), init=False)
 
     def __post_init__(self) -> None:
         now = self.clock()
@@ -39,7 +46,9 @@ class SchedulerStatusReporter:
         page_size: int,
         mamba_slots: tuple[int, int] | None = None,
         swa_tokens: tuple[int, int] | None = None,
+        generated: int | None = None,
     ) -> None:
+        """``generated``: tokens a decode step committed; None means one per request."""
         # A speculative step rides the PREFILL path but IS a decode step: reporting
         # it as a prefill would hide the tokens it produced and make decode
         # throughput read as zero while generation is clearly happening.
@@ -63,7 +72,13 @@ class SchedulerStatusReporter:
                 page_size=page_size,
                 mamba_slots=mamba_slots,
                 swa_tokens=swa_tokens,
+                generated=generated,
             )
+
+    def take_spec_counts(self) -> tuple[int, int]:
+        """Requests stepped and tokens they committed over the speculative decode steps since the last call."""
+        counts, self._spec_counts = self._spec_counts, (0, 0)
+        return counts
 
     def _report_prefill(
         self,
@@ -109,6 +124,7 @@ class SchedulerStatusReporter:
         page_size: int,
         mamba_slots: tuple[int, int] | None = None,
         swa_tokens: tuple[int, int] | None = None,
+        generated: int | None = None,
     ) -> None:
         self._decode_forward_count += 1
         emitted = getattr(batch, "spec_emitted", None)
@@ -120,7 +136,12 @@ class SchedulerStatusReporter:
             self._spec_accepted += sum(int(e.numel()) - 1 for e in emitted)
             self._spec_drafted += batch.spec_block * len(batch.reqs)
         else:
-            self._decode_generated_tokens += len(batch.reqs)
+            self._decode_generated_tokens += len(batch.reqs) if generated is None else generated
+            if generated is not None:
+                self._spec_req_steps += len(batch.reqs)
+                self._spec_tokens += generated
+                steps, tokens = self._spec_counts
+                self._spec_counts = (steps + len(batch.reqs), tokens + generated)
         if self._decode_forward_count % self.decode_log_interval != 0:
             return
 
@@ -129,6 +150,8 @@ class SchedulerStatusReporter:
         self._last_decode_time = now
         gen_throughput = self._decode_generated_tokens / gap if gap > 0 else 0.0
         self._decode_generated_tokens = 0
+        accept = f"accept len: {self._spec_tokens / self._spec_req_steps:.2f}, " if self._spec_req_steps else ""
+        self._spec_req_steps = self._spec_tokens = 0
         self.log(
             f"Decode batch, "
             f"#running-req: {running_reqs}, "
@@ -138,8 +161,11 @@ class SchedulerStatusReporter:
             f"{_mamba_msg(mamba_slots)}"
             f"gen throughput (token/s): {gen_throughput:.2f}, "
             f"{_spec_msg(self._spec_accepted, self._spec_drafted)}"
+            f"{accept}"
             f"#queue-req: {queue_reqs}"
         )
+        if self.moe_stats is not None and (line := self.moe_stats()):
+            self.log(line)
 
 
 def _usage_ratio(used: int, total: int) -> float:

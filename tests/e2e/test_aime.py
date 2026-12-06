@@ -18,7 +18,16 @@ Env knobs:
   FREETOKEN_AIME_SAMPLES        pass@N sample count when sampling (default 3)
   FREETOKEN_AIME_MIN_FREE_GIB   free-GPU-memory gate (default 70; raise for a big resident model)
   FREETOKEN_TEST_MOE_CACHE_SIZE >0 switches to the offload MoE backend (fp8/GLM/MiniMax)
+  FREETOKEN_TEST_MOE_BACKEND    offload-family backend override (default offload; e.g. hybrid)
+  FREETOKEN_TEST_MOE_CPU_THREADS  CPU MoE worker threads (0 = physical cores)
+  FREETOKEN_TEST_MOE_CACHE_AUTO 1 sizes the MoE cache from free VRAM instead of MOE_CACHE_SIZE
+  FREETOKEN_TEST_KV_RESERVE     KV token floor reserved before auto-cache fills experts
   FREETOKEN_TEST_MEM_RATIO      offload memory ratio (default 0.9)
+  FREETOKEN_TEST_SPEC_ALGORITHM speculative decoding method (mtp, dflash, dspark); each sample prints its accept len (tokens committed per verify step, the bonus token included)
+  FREETOKEN_TEST_SPEC_DRAFT_PATH  draft checkpoint (--speculative-draft-model-path)
+  FREETOKEN_TEST_SPEC_NUM_STEPS draft tokens per step (0 = the method's default)
+  FREETOKEN_TEST_SPEC_MIN_ACCEPT  accept len every sample must reach (default 0, no floor)
+  FREETOKEN_TEST_MAX_EXTEND_TOKENS  prefill chunk size (default 8192; e.g. 64 chunks the prompt)
 
 fp8 / offload recipe: point FREETOKEN_TEST_MODEL at the fp8 checkpoint dir and set
 FREETOKEN_TEST_MOE_CACHE_SIZE (e.g. 8192).
@@ -30,6 +39,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -150,6 +160,16 @@ def recommended_sampling(model_dir: Path) -> tuple[SamplingParams, int]:
     return sp, n_samples
 
 
+def format_chat(tokenizer, messages: list[dict]) -> str:
+    """The thinking-mode prompt: the checkpoint's chat template, or DeepSeek-V4's encoder module."""
+    from freetoken.tokenizer.tokenize import _apply_dsv4_chat_encoder, _load_dsv4_encoder_if_needed
+
+    encoder = _load_dsv4_encoder_if_needed(tokenizer)
+    if encoder is not None:
+        return _apply_dsv4_chat_encoder(encoder, messages, None, {"enable_thinking": True})
+    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+
+
 def build_llm(model_path: Path) -> LLM:
     """Resident by default; set FREETOKEN_TEST_MOE_CACHE_SIZE>0 to run an offload model
     (fp8 Qwen3.5-MoE, GLM-4.7, MiniMax, ... -- routed experts that do not fit in HBM)."""
@@ -161,46 +181,50 @@ def build_llm(model_path: Path) -> LLM:
         # (DSV4 -> dsv4_sparse, SWA models -> triton).
         attention_backend="auto",
         max_running_req=1,
-        max_extend_tokens=8192,
+        max_extend_tokens=int(os.environ.get("FREETOKEN_TEST_MAX_EXTEND_TOKENS", "8192")),
     )
+    if kv_cache_dtype := os.environ.get("FREETOKEN_TEST_KV_CACHE_DTYPE"):
+        kwargs["kv_cache_dtype"] = kv_cache_dtype
+    if quant_backend := os.environ.get("FREETOKEN_TEST_QUANT_BACKEND"):
+        kwargs["quant_backend"] = quant_backend  # --quant-backend syntax, e.g. moe.nvfp4=b12x
     cache_size = int(os.environ.get("FREETOKEN_TEST_MOE_CACHE_SIZE", "0"))
-    if cache_size > 0:
+    cache_auto = os.environ.get("FREETOKEN_TEST_MOE_CACHE_AUTO") == "1"
+    if cache_size > 0 or cache_auto:
         kwargs.update(
-            moe_backend="offload",
+            moe_strategy=os.environ.get("FREETOKEN_TEST_MOE_STRATEGY", "offload"),
+            moe_cpu_threads=int(os.environ.get("FREETOKEN_TEST_MOE_CPU_THREADS", "0")),
+            moe_cpu_layers=os.environ.get("FREETOKEN_TEST_MOE_CPU_LAYERS"),
+            moe_cache_auto=cache_auto,
             moe_cache_size=cache_size,
+            kv_reserve_tokens=int(os.environ.get("FREETOKEN_TEST_KV_RESERVE", "8192")),
             moe_cache_policy="lru",
             memory_ratio=float(os.environ.get("FREETOKEN_TEST_MEM_RATIO", "0.9")),
             max_seq_len_override=max_tokens() + 2048,
             cuda_graph_max_bs=1,
         )
+    if algorithm := os.environ.get("FREETOKEN_TEST_SPEC_ALGORITHM"):
+        kwargs.update(
+            speculative_algorithm=algorithm,
+            speculative_draft_model_path=os.environ.get("FREETOKEN_TEST_SPEC_DRAFT_PATH") or None,
+            speculative_num_steps=int(os.environ.get("FREETOKEN_TEST_SPEC_NUM_STEPS", "0")),
+        )
     return LLM(**kwargs)
 
 
-def visible_gpu_index() -> int:
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not visible:
-        return 0
-    first = visible.split(",", 1)[0].strip()
-    return int(first)
+def accept_len(llm: LLM) -> float | None:
+    """Tokens committed per verify step since the last call, the bonus token included, as the decode log's accept len; None without speculative decoding."""
+    steps, tokens = llm.status_reporter.take_spec_counts()
+    return tokens / steps if steps else None
 
 
 def free_gpu_memory_gib() -> float:
+    # A child respects UUID visibility and CUDA_DEVICE_ORDER without initializing
+    # the engine's parent process, on both CUDA and ROCm.
     result = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-gpu=index,memory.free",
-            "--format=csv,noheader,nounits",
-        ],
-        check=True,
-        text=True,
-        capture_output=True,
+        [sys.executable, "-c", "import torch; print(torch.cuda.mem_get_info(0)[0])"],
+        check=True, text=True, capture_output=True,
     )
-    target = visible_gpu_index()
-    for line in result.stdout.splitlines():
-        index, free_mib = [part.strip() for part in line.split(",", 1)]
-        if int(index) == target:
-            return int(free_mib) / 1024
-    raise RuntimeError(f"GPU {target} is not visible in nvidia-smi")
+    return int(result.stdout.strip()) / (1 << 30)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="AIME e2e needs CUDA")
@@ -238,18 +262,14 @@ def test_aime():
     # Build the engine once and reuse it across every selected problem.
     llm = build_llm(model_path)
     sampling, n_samples = recommended_sampling(model_path)
+    min_accept = float(os.environ.get("FREETOKEN_TEST_SPEC_MIN_ACCEPT", "0"))
 
     failures: list[tuple[int, list[str | None], str]] = []
+    low_accept: list[str] = []
     for idx in selected:
         row = rows[idx]
         prompt, expected = row["prompt"], str(row["answer"])
-        messages = [{"role": "user", "content": prompt}]
-        formatted_prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=True,
-        )
+        formatted_prompt = format_chat(tokenizer, [{"role": "user", "content": prompt}])
         # Decode at the model's recommended params and check pass@N: the expected answer must
         # appear in at least one of N samples (single greedy/sampled runs are brittle -- see
         # recommended_sampling docstring).
@@ -257,6 +277,11 @@ def test_aime():
         for _ in range(n_samples):
             outputs = llm.generate([formatted_prompt], sampling)
             answers.append(extract_answer(str(outputs[0]["text"])))
+            accept = accept_len(llm)
+            if accept is not None:
+                print(f"req {idx + 1}: {len(outputs[0]['token_ids'])} tokens, accept len {accept:.2f}, answer {answers[-1]}")
+            if min_accept and (accept or 0.0) < min_accept:
+                low_accept.append(f"req {idx + 1}: accept len {accept or 0.0:.2f}")
         if expected not in answers:
             failures.append((idx + 1, answers, expected))
 
@@ -264,3 +289,4 @@ def test_aime():
         f"  req {req_id}: answers={answers} expected={expected}"
         for req_id, answers, expected in failures
     )
+    assert not low_accept, f"accept len below FREETOKEN_TEST_SPEC_MIN_ACCEPT={min_accept}:\n" + "\n".join(f"  {line}" for line in low_accept)

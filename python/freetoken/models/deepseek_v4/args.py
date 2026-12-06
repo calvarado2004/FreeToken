@@ -83,6 +83,17 @@ class DeepseekV4Args:
     # describe what the CHECKPOINT ships; this says whether to pay for it. Off by default
     # because the drafter's own routed experts enlarge the host banks and the GPU cache.
     dspark_enabled: bool = False
+    # ----- vision tower (DeepSeek-V4-Flash-Vision-Exp; 0 on the text-only releases) -----
+    vision_n_layers: int = 0
+    vision_dim: int = 1024
+    vision_n_heads: int = 16
+    vision_inter_dim: int = 2816
+    vision_patch_size: int = 14
+    vision_rope_theta: float = 10000.0
+    vision_downsample_ratio: int = 3
+    vision_max_n_token: int = 384
+    vision_min_pixels: int = 147456
+    vision_max_wh_ratio: int = 8
 
     def __post_init__(self) -> None:
         # JSON lists -> tuple so the dataclass stays hashable / immutable-ish.

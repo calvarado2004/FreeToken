@@ -34,14 +34,13 @@ from typing import Sequence
 
 import torch
 import torch.nn.functional as F
-from torch import nn
 
 from freetoken.kernel.triton.dsv4.hc import hc_pre_combine
 from freetoken.kernel.triton.dsv4.norm import inv_rms
+from freetoken.layers import BaseOP, LinearReplicated, OPList, RMSNorm
 from freetoken.utils import init_logger
 
 from .args import DeepseekV4Args
-from .layers import Linear, RMSNorm
 from .parallel import div_tp
 
 logger = init_logger(__name__)
@@ -212,7 +211,7 @@ class DSparkAdaptiveVerification:
         return width
 
 
-class MarkovHead(nn.Module):
+class MarkovHead(BaseOP):
     """Low-rank transition bias over the vocabulary (V x r, then r x V).
 
     ``markov_w1[token]`` embeds the previously sampled token; ``markov_w2`` turns that
@@ -222,25 +221,20 @@ class MarkovHead(nn.Module):
     """
 
     def __init__(self, args: DeepseekV4Args):
-        super().__init__()
         self.rank = args.dspark_markov_rank
-        self.markov_w1 = nn.Embedding(args.vocab_size, self.rank)
-        self.markov_w1.weight.requires_grad_(False)
-        self.markov_w2 = nn.Parameter(
-            torch.empty(args.vocab_size, self.rank, dtype=torch.bfloat16),
-            requires_grad=False,
-        )
+        self.markov_w1 = torch.empty(args.vocab_size, self.rank, dtype=torch.bfloat16)
+        self.markov_w2 = torch.empty(args.vocab_size, self.rank, dtype=torch.bfloat16)
 
     def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         """``[B]`` token ids -> ``[B, r]`` Markov embedding."""
-        return self.markov_w1(token_ids)
+        return F.embedding(token_ids, self.markov_w1)
 
     def bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         """``[B, r]`` -> ``[B, vocab]`` transition bias."""
         return F.linear(markov_embed.to(self.markov_w2.dtype), self.markov_w2)
 
 
-class ConfidenceHead(nn.Module):
+class ConfidenceHead(BaseOP):
     """Per-position acceptance confidence, from the head hidden plus the Markov embedding.
 
     Its output feeds DSpark's hardware-aware prefix scheduler: cumulative survival
@@ -249,18 +243,14 @@ class ConfidenceHead(nn.Module):
     """
 
     def __init__(self, args: DeepseekV4Args):
-        super().__init__()
-        self.proj = nn.Parameter(
-            torch.empty(1, args.dim + args.dspark_markov_rank, dtype=torch.float32),
-            requires_grad=False,
-        )
+        self.proj = torch.empty(1, args.dim + args.dspark_markov_rank, dtype=torch.float32)
 
     def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
         x = torch.cat([hidden, markov_embed], dim=-1).float()
         return torch.sigmoid(F.linear(x, self.proj).squeeze(-1))
 
 
-class DSparkDrafter(nn.Module):
+class DSparkDrafter(BaseOP):
     """The ``mtp.*`` stack: block proposal for DeepSeek-V4-Flash.
 
     Built only when dSpark is both shipped by the checkpoint and enabled at runtime;
@@ -268,8 +258,7 @@ class DSparkDrafter(nn.Module):
     write the same paged pools as the target, at layer ids ``n_layers + k``.
     """
 
-    def __init__(self, args: DeepseekV4Args):
-        super().__init__()
+    def __init__(self, args: DeepseekV4Args, *, quant_config=None, strategy: str = "offload", decode_target: str = "gpu", prefix: str = "drafter"):
         # Imported here: model.py imports this module, so a top-level import would cycle.
         from .model import Block
 
@@ -286,35 +275,34 @@ class DSparkDrafter(nn.Module):
         # The target's hidden state at three layers, concatenated, projected back to one
         # hidden width. Replicated: it is the drafter's single input, and sharding it
         # would need a collective before the first draft layer.
-        self.main_proj = Linear(self.dim * len(self.target_layer_ids), self.dim, kind="fp8")
+        self.main_proj = LinearReplicated(self.dim * len(self.target_layer_ids), self.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.main_proj")
         self.main_norm = RMSNorm(self.dim, self.norm_eps)
 
         # Full DSV4 blocks, continuing the target's layer ids. compress_ratio=0: the
         # checkpoint ships no compressor or indexer for these layers.
-        self.layers = nn.ModuleList(
-            [Block(args.n_layers + k, args, compress_ratio=0) for k in range(n_draft)]
-        )
+        self.layers = OPList([
+            Block(
+                args.n_layers + k, args, compress_ratio=0, strategy=strategy,
+                decode_target=decode_target, quant_config=quant_config,
+                prefix=f"{prefix}.layers.{k}",
+            )
+            for k in range(n_draft)
+        ])
         # The block is proposed as a unit, so a drafted query may see the whole block
         # rather than only what precedes it. Without this the five positions would be
         # five serial steps wearing a block's clothing.
-        for layer in self.layers:
+        for layer in self.layers.op_list:
             layer.attn.non_causal = True
 
         self.norm = RMSNorm(self.dim, self.norm_eps)
         hc_dim = self.hc_mult * self.dim
-        self.hc_head_fn = nn.Parameter(
-            torch.empty(self.hc_mult, hc_dim, dtype=torch.float32), requires_grad=False
-        )
-        self.hc_head_base = nn.Parameter(
-            torch.empty(self.hc_mult, dtype=torch.float32), requires_grad=False
-        )
-        self.hc_head_scale = nn.Parameter(
-            torch.empty(1, dtype=torch.float32), requires_grad=False
-        )
+        self.hc_head_fn = torch.empty(self.hc_mult, hc_dim, dtype=torch.float32)
+        self.hc_head_base = torch.empty(self.hc_mult, dtype=torch.float32)
+        self.hc_head_scale = torch.empty(1, dtype=torch.float32)
 
         self.markov_head = MarkovHead(args)
         self.confidence_head = ConfidenceHead(args)
-        # Bound by the Transformer: the drafter shares the target's embedding table and
+        # Set by the Transformer (underscore: BaseOP state skips it): the drafter shares the target's embedding table and
         # output head, both vocabulary-parallel under TP, so it must reach them through
         # the target's methods rather than holding tensors of its own.
         self._embed_tokens = None
@@ -324,7 +312,7 @@ class DSparkDrafter(nn.Module):
         div_tp(args.moe_inter_dim, "moe_inter_dim", multiple_of=128)
 
     def bind(self, pool, device: torch.device) -> None:
-        for layer in self.layers:
+        for layer in self.layers.op_list:
             layer.attn.bind(pool, device)
 
     def combine_target_hidden(self, aux_hidden: torch.Tensor) -> torch.Tensor:
@@ -339,7 +327,7 @@ class DSparkDrafter(nn.Module):
                 f"dSpark expects the target hidden at layers {self.target_layer_ids} "
                 f"concatenated ({expect} wide), got {aux_hidden.shape[-1]}"
             )
-        return self.main_norm(self.main_proj(aux_hidden))
+        return self.main_norm.forward(self.main_proj.forward(aux_hidden))
 
     def store_context_kv(
         self, main_x: torch.Tensor, positions: torch.Tensor, window_slots: torch.Tensor
@@ -361,8 +349,6 @@ class DSparkDrafter(nn.Module):
         rotated as though it did, and the drafter would attend against phases the target
         never used. That degrades acceptance without ever raising.
         """
-        from freetoken.kernel.triton.dsv4.fp8_linear import act_quant_fp8_inplace
-
         # apply_rotary_emb_decode, not apply_rotary_emb: the frequencies here are
         # PER ROW (gathered by absolute position), which is the decode variant's
         # contract. apply_rotary_emb broadcasts ONE row of frequencies across the
@@ -376,16 +362,16 @@ class DSparkDrafter(nn.Module):
                 f"({main_x.shape[0]})"
             )
         rd = self.args.rope_head_dim
-        for layer in self.layers:
+        for layer in self.layers.op_list:
             attn = layer.attn
-            freqs = attn.freqs_cis.index_select(0, positions)
-            kv = attn.kv_norm(attn.wkv(main_x))
+            freqs = attn._freqs_cis.index_select(0, positions)
+            kv = attn.kv_norm.forward(attn.wkv.forward(main_x))
             # [T, rd] -> [T, 1, rd]: the decode rotary wants a head dim to broadcast
             # each row's frequencies over. The view aliases kv, so the in-place write
             # lands in the tensor that gets stored.
             rope_view = kv[..., -rd:].unsqueeze(1)
             apply_rotary_emb_decode(rope_view, freqs)
-            act_quant_fp8_inplace(kv[..., :-rd], 64)
+            # no act-quant here: the window pool's store applies its own row format
             attn.attn.store_window(kv, attn.layer_id, window_slots)
 
     def catch_up_context(
@@ -461,7 +447,7 @@ class DSparkDrafter(nn.Module):
         # base logits use norm(head_hidden), while equation 7's confidence projection
         # consumes head_hidden itself.  Normalizing before returning silently changes
         # every confidence score even though the proposal logits still look plausible.
-        base_logits = target_logits_fn(self.norm(head_hidden)).view(
+        base_logits = target_logits_fn(self.norm.forward(head_hidden)).view(
             len(segments), gamma, -1
         )
         return self.sample_block(
@@ -522,7 +508,7 @@ class DSparkDrafter(nn.Module):
         the projected target hidden by the caller. Returns ``[1, T, dim]``.
         """
         h = embeds.unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
-        for layer in self.layers:
+        for layer in self.layers.op_list:
             h = layer.prefill_batched(h, input_ids, segments, positions)
         return self.hc_head(h)
 
@@ -569,7 +555,7 @@ class DSparkDrafter(nn.Module):
             next_token = torch.cat(step_tokens)
             proposed[:, k].copy_(next_token)
             confidence[:, k].copy_(
-                self.confidence_head(head_hidden[:, k], markov)
+                self.confidence_head.forward(head_hidden[:, k], markov)
             )
             prev = next_token
         return proposed.flatten(), q.flatten(0, 1), confidence.flatten()

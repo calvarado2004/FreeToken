@@ -229,7 +229,7 @@ def test_every_consumer_of_the_moe_layer_count_agrees(enabled):
     # 3. the DSV4 KV pool, which indexes window_pool by layer id -- a draft layer
     #    storing its KV past the end of that list is an IndexError mid-generation,
     #    not at startup.
-    from freetoken.kvcache.dsv4_paged_pool import DSV4PagedKVCache
+    from freetoken.kvcache.dsv4.v4_pool import DSV4PagedKVCache
     assert len(args.layer_compress_ratios) == expected
 
     # 4. the model's offload-MoE layer iterator, which the cache counts

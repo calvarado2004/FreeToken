@@ -24,7 +24,7 @@ from freetoken.models.config import (
 )
 
 
-def _spec(name, attn_type, *, mla=False, sliding_window=None, index_head_dim=0):
+def _spec(name, attn_type, *, mla=False, sliding_window=None, index_head_dim=0, index_ratio=1):
     return KVCacheGroupSpec(
         name=name,
         layer_ids=(0, 1),
@@ -34,11 +34,14 @@ def _spec(name, attn_type, *, mla=False, sliding_window=None, index_head_dim=0):
         mla=mla,
         index_head_dim=index_head_dim,
         num_index_layers=2 if index_head_dim else 0,
+        index_ratio=index_ratio,
         attn_type=attn_type,
     )
 
 
 def _model_config(kind):
+    from freetoken.models.config import RotaryConfig
+
     mc = SimpleNamespace(
         model_type=kind,
         single_stream_only=False,
@@ -47,7 +50,9 @@ def _model_config(kind):
         has_swa_attention=False,
         has_linear_attention=False,
         num_layers=4,
-        rotary_config=SimpleNamespace(max_position=1024),
+        slot_states=(),
+        model_is_mrope=False,
+        rotary_config=RotaryConfig(head_dim=128, rotary_dim=128, max_position=1024, base=1e4, scaling=None),
     )
     if kind == "full":
         specs = (_spec("full", AttnType.FULL),)
@@ -67,6 +72,11 @@ def _model_config(kind):
     elif kind == "bsa":
         # MiniMax-M3 shape: one FULL-family group, mla=False + index dims -> BSA.
         specs = (_spec("full", AttnType.BSA, index_head_dim=128),)
+    elif kind == "qsa":
+        # Qwen3.8-Flash-Next shape: hybrid-linear + one FULL-family group whose index keys
+        # are compressed index_ratio:1 -> QSA.
+        mc.has_linear_attention = True
+        specs = (_spec("full", AttnType.QSA, index_head_dim=128, index_ratio=4),)
     elif kind == "linear_hybrid":
         mc.has_linear_attention = True
         specs = (_spec("full", AttnType.FULL),)
@@ -109,6 +119,7 @@ def _patch_env(monkeypatch, *, major=9, flashinfer=True, sgl=True):
         ("dsa", "dsa"),  # MLA + DSA indexer (GLM-5.2 shape)
         ("dsv4", "dsv4_sparse"),
         ("bsa", "m3_sparse"),  # MiniMax-M3 block-sparse GQA
+        ("qsa", "qsa_sparse"),  # Qwen3.8-Flash-Next compressed-block sparse
     ],
 )
 def test_auto_resolves_per_type(monkeypatch, kind, expected):
@@ -143,6 +154,39 @@ def test_bsa_rejects_float32_dtype(monkeypatch):
         _adjust_config(config)
 
 
+def test_auto_qsa_sets_page_size_64(monkeypatch):
+    # qsa_sparse registers page_sizes=(64,) (a 4-token compress group must never straddle
+    # a page); the generic backend page-size coercion takes the default 1 to 64.
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("qsa", attention_backend="auto")
+    assert config.page_size == 1
+    _adjust_config(config)
+    assert config.page_size == 64
+
+
+def test_qsa_coerces_explicit_page_size(monkeypatch):
+    # Same policy as m3_sparse (page_sizes=(128,)): an unsupported explicit value is
+    # coerced to the backend's page size with a warning, not rejected.
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("qsa", attention_backend="auto", page_size=16)
+    _adjust_config(config)
+    assert config.page_size == 64
+
+
+def test_qsa_rejects_float32_dtype(monkeypatch):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("qsa", attention_backend="auto")
+    object.__setattr__(config, "dtype", torch.float32)
+    with pytest.raises(ValueError, match="16-bit"):
+        _adjust_config(config)
+
+
 def test_auto_dsv4_sets_window_page_size(monkeypatch):
     from freetoken.engine.engine import _adjust_config
 
@@ -160,9 +204,16 @@ def test_auto_dsv4_sets_window_page_size(monkeypatch):
         ("full", "dsv4_sparse"),
         ("full", "m3_sparse"),
         ("swa", "dsa"),
+        ("full", "qsa_sparse"),
         # forward gates: generic backends on the BSA-locked model
         ("bsa", "fi"),
         ("bsa", "triton"),
+        # forward gates: generic and neighbouring sparse backends on the QSA-locked model
+        ("qsa", "fi"),
+        ("qsa", "fa"),
+        ("qsa", "triton"),
+        ("qsa", "m3_sparse"),
+        ("bsa", "qsa_sparse"),
         # forward gates: generic backends on type-locked models
         ("mla", "fi"),
         ("mla", "triton"),
@@ -196,6 +247,7 @@ def test_illegal_combinations_rejected_at_config_time(monkeypatch, kind, backend
         ("mla", "dsa"),
         ("dsa", "dsa"),
         ("dsv4", "dsv4_sparse"),
+        ("qsa", "qsa_sparse"),
         ("swa", "triton"),
         ("full", "triton"),
         ("full", "fa,fi"),
@@ -211,38 +263,15 @@ def test_legal_explicit_combinations_pass(monkeypatch, kind, backend):
 
 
 @pytest.mark.parametrize("kind", ["mla", "dsa"])
-def test_mla_requires_page_size_one(monkeypatch, kind):
+def test_mla_auto_adjusts_page_size(monkeypatch, kind):
+    """Any --page-size is auto-adjusted (with a warning) to the layout's
+    required size: 1 for plain latent-KV, 64 for the kpool variant."""
     from freetoken.engine.engine import _adjust_config
 
     _patch_env(monkeypatch)
     config = _config(kind, attention_backend="auto", page_size=16)
-    with pytest.raises(ValueError, match="page-size 1"):
-        _adjust_config(config)
-
-
-def test_hybrid_linear_opt_out_rejects_backend(monkeypatch):
-    import dataclasses
-
-    from freetoken.attention import attention_backend_info
-    from freetoken.engine import engine
-    from freetoken.engine.engine import _adjust_config
-
-    _patch_env(monkeypatch)
-    real_info = attention_backend_info
-
-    def _info(name):
-        info = real_info(name)
-        return dataclasses.replace(info, hybrid_linear_ok=False) if name == "fa" else info
-
-    monkeypatch.setattr(engine, "attention_backend_info", _info)
-    # auto skips the opted-out backend ...
-    config = _config("linear_hybrid", attention_backend="auto")
     _adjust_config(config)
-    assert config.attention_backend == "fi"
-    # ... and an explicit choice of it is rejected
-    config = _config("linear_hybrid", attention_backend="fa")
-    with pytest.raises(ValueError, match="hybrid-linear"):
-        _adjust_config(config)
+    assert config.page_size == 1
 
 
 def test_trtllm_page_size_coercion_is_part_aware(monkeypatch):
@@ -372,3 +401,86 @@ def dataclasses_replace_groups(mc, groups):
     import dataclasses
 
     return dataclasses.replace(mc, attention_groups=groups)
+
+
+def test_linear_attention_defaults_to_hybrid_radix():
+    from freetoken.engine.engine import _resolve_cache_type
+
+    assert _resolve_cache_type(True, "radix") == "hybrid_radix"
+    assert _resolve_cache_type(True, "naive") == "naive"
+
+
+# Speculative decoding x windowed KV: engine.py refuses a windowed target unless the proposer
+# passes target_may_be_windowed (shared-KV admits hybrid SWA; mtp/dflash never reach it).
+
+
+class _Draft:
+    @staticmethod
+    def check_source(path, target_path):
+        pass
+
+
+def _spec_config(kind, backend, method, monkeypatch):
+    from freetoken.spec.mtp.proposer import MTPProposer
+    from freetoken.spec.mtp.shared_proposer import SharedKVMTPProposer
+
+    monkeypatch.setattr(MTPProposer, "_draft_class", classmethod(lambda cls, config: _Draft))
+    monkeypatch.setattr(SharedKVMTPProposer, "_draft_class", classmethod(lambda cls, config: _Draft))
+    config = _config(kind, attention_backend=backend, speculative_algorithm="mtp")
+    object.__setattr__(config, "hf_config", SimpleNamespace(architectures=["Gemma4ForCausalLM"]))
+    object.__setattr__(config, "model_spec", SimpleNamespace(spec_drafts={method: "freetoken.test:draft"}))
+    return config
+
+
+@pytest.mark.parametrize(
+    "kind, backend, method, allowed",
+    [
+        # the shared assistant keeps no KV: it reads the target's slabs through a read-only view
+        ("swa", "triton", "shared_kv_mtp", True),
+        # an mtp-draft family keeps the draft's own KV, so the window frees could release rows it reads
+        ("swa", "triton", "mtp", False),
+        # the DSV4 window tiers keep the refusal even for the shared assistant
+        ("dsv4", "dsv4_sparse", "shared_kv_mtp", False),
+    ],
+)
+def test_windowed_target_admits_only_read_only_drafts(monkeypatch, kind, backend, method, allowed):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _spec_config(kind, backend, method, monkeypatch)
+    if allowed:
+        _adjust_config(config)
+        assert config.speculative_algorithm == "mtp" and config.speculative_num_steps == 3
+    else:
+        with pytest.raises(ValueError, match="sliding-window or DSV4 window-tier"):
+            _adjust_config(config)
+
+
+def test_mtp_cli_dispatches_by_the_declared_draft_method():
+    from freetoken.models.register import _MODEL_REGISTRY
+    from freetoken.spec.mtp.proposer import MTPProposer
+    from freetoken.spec.mtp.shared_proposer import SharedKVMTPProposer
+    from freetoken.spec.runner import proposer_class
+
+    def spec_cfg(arch):
+        return SimpleNamespace(
+            speculative_algorithm="mtp", model_spec=_MODEL_REGISTRY[arch],
+            hf_config=SimpleNamespace(architectures=[arch]), tp_info=SimpleNamespace(size=1),
+        )
+
+    assert proposer_class(spec_cfg("Gemma4ForCausalLM")) is SharedKVMTPProposer
+    assert proposer_class(spec_cfg("Qwen3_5ForCausalLM")) is MTPProposer
+    # gpt-oss resolves the hybrid pool but declares no draft: dispatch, not the gate, keeps it off the
+    # shared proposer and its MTP refusal verbatim
+    draft_less = spec_cfg("GptOssForCausalLM")
+    assert proposer_class(draft_less) is MTPProposer
+    with pytest.raises(ValueError, match="MTP is not supported for GptOssForCausalLM yet"):
+        MTPProposer.adjust_config(draft_less, lambda name, value: None)
+
+
+def test_dflash_keeps_the_windowed_refusal():
+    from freetoken.spec.runner import SpecRunner
+
+    # dflash's own adjust_config demands a draft checkpoint before the window gate, so its
+    # refusal is pinned on the predicate engine.py:221 consults
+    assert SpecRunner.target_may_be_windowed(_config("swa", speculative_algorithm="dflash")) is False
