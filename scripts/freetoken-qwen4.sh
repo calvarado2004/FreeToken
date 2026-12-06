@@ -80,7 +80,7 @@ running_pid() {
 service_pids() {
     {
         pgrep -u "$(id -u)" -f "ft serve --model $MODEL" 2>/dev/null
-        pgrep -u "$(id -u)" -f "^$FT_DIR/.venv/bin/python3 -c from multiprocessing.spawn" 2>/dev/null
+        pgrep -u "$(id -u)" -f "^$FT_DIR/.venv/bin/python(3(\.[0-9]+)?)? -c from multiprocessing.spawn" 2>/dev/null
         ss -ltnp 2>/dev/null \
             | grep -E ":($PORT|$RDZV_PORT) " \
             | grep -oE 'pid=[0-9]+' | cut -d= -f2
