@@ -45,7 +45,7 @@ MOE_STRATEGY="${MOE_STRATEGY:-hybrid}"
 MOE_CACHE_SIZE="${MOE_CACHE_SIZE:-}"
 NUM_PAGES="${NUM_PAGES:-}"
 # ~20 KB of bf16 KV per token over the 10 full-attention layers: 64K tokens is ~1.3 GB of the card.
-KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS:-262144}"
+KV_RESERVE_TOKENS="${KV_RESERVE_TOKENS-262144}"  # empty: no reserve
 # Ampere has no FP8 tensor cores: the indexer keys and KV stay bf16.
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"
