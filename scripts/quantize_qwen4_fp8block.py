@@ -44,8 +44,10 @@ def _tiny_model_dir(model: str, out: str) -> str:
     config = AutoConfig.from_pretrained(model, trust_remote_code=True)
     text = config.text_config
     layer_types = list(text.layer_types)
-    # keep one linear-attention layer that carries the PLE and one full-attention layer
-    keep = [layer_types.index("linear_attention"), layer_types.index("full_attention")]
+    # keep one linear-attention layer that carries the PLE and one sparse-attention layer
+    # (transformers loads the checkpoint's "full_attention" as "indexed_attention")
+    sparse = "indexed_attention" if "indexed_attention" in layer_types else "full_attention"
+    keep = [layer_types.index("linear_attention"), layer_types.index(sparse)]
     text.layer_types = [layer_types[i] for i in sorted(keep)]
     text.num_hidden_layers = 2
     text.num_experts = 4

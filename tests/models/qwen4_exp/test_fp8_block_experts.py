@@ -344,6 +344,18 @@ def test_real_checkpoint_quant_config_matches_the_recipe():
 
 
 @needs_fp8b
+def test_real_checkpoint_config_parses_as_fp8_block_qwen4():
+    """llm-compressor re-saves config.json through transformers (layer types become indexed_attention)."""
+    from freetoken.models.qwen4_exp.config import parse_config
+    from freetoken.utils import cached_load_hf_config
+
+    _cfg, text = _text_config(FP8B_MODEL)
+    config = parse_config(cached_load_hf_config(FP8B_MODEL))
+    assert config.expert_quant == str(QuantKind.FP8_BLOCK)
+    assert config.num_layers == text["num_hidden_layers"]
+
+
+@needs_fp8b
 def test_real_checkpoint_has_every_expert_in_fp8_block_layout(fp8b_headers):
     _cfg, text = _text_config(FP8B_MODEL)
     h, inter, experts = text["hidden_size"], text["moe_intermediate_size"], text["num_experts"]
