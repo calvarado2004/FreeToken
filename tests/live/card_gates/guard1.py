@@ -19,6 +19,9 @@ grams = collections.Counter(" ".join(w[i:i + 12]) for i in range(max(0, len(w) -
 rep = max(grams.values()) if grams else 0
 foreign = len(re.findall(r"[぀-ヿ㐀-鿿가-힯Ѐ-ӿ؀-ۿ]", rs + ans))
 fin = r["choices"][0]["finish_reason"]
+for gram, n in grams.most_common(3):
+    if n > 3:
+        print(f"  repeated x{n}: {gram!r}")
 ok = fin == "stop" and "dog" in ans.lower() and rep <= 3 and foreign == 0 and len(rs) > 0
 print(f"finish={fin} dog={'dog' in ans.lower()} tokens={r['usage']['completion_tokens']} max12gram={rep} "
       f"foreign={foreign} reasoning_chars={len(rs)} -> {'PASS' if ok else 'FAIL'}")
