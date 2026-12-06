@@ -9,7 +9,7 @@ from common import chat
 
 FS = {
     "README.md": "Service config lives in config/. Prices are in data/prices.json; the discount rule is in config/discount.txt.",
-    "config/discount.txt": "Orders with more than 3 items get 15 percent off the subtotal.",
+    "config/discount.txt": "Orders with more than 3 units in total (the sum of all quantities) get 15 percent off the subtotal.",
     "config/limits.yaml": "max_items: 20\nregion: west\n",
     "data/prices.json": json.dumps({"widget": 12.5, "gizmo": 7.25, "doohickey": 3.0}),
     "data/order_42.json": json.dumps({"id": 42, "items": [["widget", 2], ["gizmo", 3], ["doohickey", 4]]}),
