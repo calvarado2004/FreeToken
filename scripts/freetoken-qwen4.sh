@@ -21,8 +21,8 @@
 # and runs misses on its NUMA node's CPU executor (--moe-strategy hybrid splits them by the measured
 # bandwidths, see bench-bw). Under TP the text model is served alone (--text-model-only): the
 # vision tower is not sharded. GPU pins the ranks to cards (comma-separated, entry i = rank i);
-# empty uses every card. TP_SIZE=1 serves one card with the vision tower and SPECULATIVE_MTP=1
-# (FreeToken drafts at TP 1 only).
+# empty uses every card. TP_SIZE=1 serves one card with the vision tower. SPECULATIVE_MTP=1 drafts
+# with the checkpoint's MTP head at any TP (every rank commits rank 0's drafts).
 
 set -uo pipefail
 
@@ -90,9 +90,6 @@ service_pids() {
 # The ft serve argv for the current settings, in SERVE_CMD. Refuses settings FreeToken cannot load.
 build_serve_cmd() {
     case "$TP_SIZE" in 1|2|4) ;; *) die "TP_SIZE=$TP_SIZE: Qwen4's 16 GDN key heads and 512-wide experts split over 1, 2 or 4 ranks" ;; esac
-    if [ "$TP_SIZE" != "1" ] && [ "$SPECULATIVE_MTP" = "1" ]; then
-        die "SPECULATIVE_MTP=1 needs TP_SIZE=1: FreeToken refuses speculative decoding under tensor parallelism"
-    fi
     local spec=()
     [ "$SPECULATIVE_MTP" = "1" ] && spec=(--speculative-algorithm mtp --speculative-num-steps "$SPECULATIVE_NUM_STEPS")
     local cache_geometry=()

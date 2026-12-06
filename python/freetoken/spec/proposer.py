@@ -49,14 +49,16 @@ class Proposer:
 
     # True: the draft's KV slot i depends on token i+1, so the prefix cache keys position i by (t_i, t_{i+1})
     radix_lookahead: ClassVar[bool] = False
+    # True: the draft shards under TP like the target (it is built from the target's TP-aware layers and
+    # reader). SpecRunner then makes every rank use rank 0's drafts and verify results.
+    supports_tp: ClassVar[bool] = False
 
     @classmethod
     def adjust_config(cls, config, override) -> None:
-        """Raise if this proposer cannot serve the config; the base rejects TP > 1."""
-        if config.tp_info.size > 1:
+        """Raise if this proposer cannot serve the config; the base rejects TP > 1 unless the draft shards (``supports_tp``)."""
+        if config.tp_info.size > 1 and not cls.supports_tp:
             raise ValueError(
-                "speculative decoding needs --tp 1 for now: without a cross-rank agreement on the drafts, "
-                "near-tied draft argmaxes can differ between ranks and the ranks diverge"
+                f"speculative decoding with {cls.__name__} needs --tp 1: its draft model is not sharded for tensor parallelism"
             )
 
     @classmethod

@@ -80,6 +80,13 @@ def test_default_command_is_tp4_hybrid_text_only_with_the_table_on_disk(server_p
     assert _get(server_parser, ns, "--model").endswith("/models/Qwen4-35B-A3B-FP8B")
 
 
+def test_tp4_mtp_drafting_command_parses(server_parser):
+    ns = _parse(server_parser, _argv(SPECULATIVE_MTP="1", SPECULATIVE_NUM_STEPS="3"))
+    assert _get(server_parser, ns, "--tensor-parallel-size") == 4
+    assert _get(server_parser, ns, "--speculative-algorithm") == "mtp"
+    assert _get(server_parser, ns, "--speculative-num-steps") == 3
+
+
 def test_one_card_mtp_drafting_command_parses(server_parser):
     argv = _argv(TP_SIZE="1", GPU="0", SPECULATIVE_MTP="1", SPECULATIVE_NUM_STEPS="2")
     ns = _parse(server_parser, argv)
@@ -111,7 +118,6 @@ def test_every_supported_tp_size_parses(server_parser, tp):
 
 @pytest.mark.parametrize("env, message", [
     ({"TP_SIZE": "8"}, "split over 1, 2 or 4 ranks"),  # 512 / 8 is not a whole fp8 block
-    ({"TP_SIZE": "4", "SPECULATIVE_MTP": "1"}, "needs TP_SIZE=1"),
 ])
 def test_settings_freetoken_cannot_serve_are_refused_before_anything_starts(env, message):
     for command in ("print-cmd", "start"):

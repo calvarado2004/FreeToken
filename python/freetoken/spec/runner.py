@@ -19,6 +19,10 @@ if TYPE_CHECKING:
     from freetoken.models.config import SlotStateSpec
 
 
+# _from_rank0 sends value + _OFFSET as three 7-bit digits
+_OFFSET = 1 << 20
+
+
 def proposer_class(config) -> type[Proposer]:
     from freetoken.models.register import _load_attr
     from freetoken.spec import DRAFT_PROPOSERS, PROPOSERS
@@ -45,6 +49,14 @@ class SpecRunner:
         self.proposer = proposer_class(config)(config, engine.model)
         self.radix_lookahead = self.proposer.radix_lookahead
         self.engine = None
+        # Under TP every rank drafts and verifies on its own copy of the replicated logits; a near-tie can
+        # still break differently per rank (a reduction order, a sampler draw), and ranks that commit
+        # different tokens corrupt each other's KV. Rank 0's drafts and verify results are broadcast so
+        # every rank writes the same tokens: two small int64 collectives per step.
+        self._tp_size = config.tp_info.size
+        self._comm = None
+        if self._tp_size > 1 and config.model_config.vocab_size >= _OFFSET:
+            raise ValueError(f"speculative decoding under TP sends token ids below {_OFFSET}; the vocabulary has {config.model_config.vocab_size}")
         # the step's drafts, from propose_into to the verify_step of the same batch
         self._proposal: SpecProposal | None = None
 
@@ -104,7 +116,10 @@ class SpecRunner:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
-        self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        if self._tp_size > 1:
+            proposal = proposal._replace(draft_token_ids=self._from_rank0(proposal.draft_token_ids))
+        self._proposal = proposal
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
 
@@ -122,6 +137,8 @@ class SpecRunner:
             )
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+        if self._tp_size > 1:
+            out, emitted = self._from_rank0(out), self._from_rank0(emitted)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
@@ -129,6 +146,25 @@ class SpecRunner:
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
         return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+
+    def _from_rank0(self, t: torch.Tensor) -> torch.Tensor:
+        """Integer ``t`` (token ids, -1 pads, counts) as TP rank 0 holds it, on every rank.
+
+        Through the TP all-reduce, which takes bf16 only (pynccl): each value + 2**20 is sent as three
+        7-bit digits, every integer in 0..127 is exact in bf16, and rank 0's digits plus the other
+        ranks' zeros sum exactly in any order. Values must lie in [-2**20, 2**20).
+        """
+        from freetoken.distributed import DistributedCommunicator, get_tp_info
+
+        if self._comm is None:
+            self._comm = DistributedCommunicator()
+            self._digit_scale = torch.tensor([1, 1 << 7, 1 << 14], dtype=torch.int64, device=t.device)
+        flat = t.reshape(-1).to(torch.int64) + _OFFSET
+        digits = ((flat.unsqueeze(1) // self._digit_scale) % 128).to(torch.bfloat16)
+        if get_tp_info().rank != 0:
+            digits.zero_()
+        digits = self._comm.all_reduce(digits)
+        return ((digits.to(torch.int64) * self._digit_scale).sum(1) - _OFFSET).view(t.shape).to(t.dtype)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)
