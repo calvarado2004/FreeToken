@@ -116,6 +116,11 @@ def _write_tiny_mtp(model: str, out: str, num_experts: int) -> None:
         with open(index_path, encoding="utf-8") as fh:
             index = json.load(fh)
     else:
+        # transformers loads a lone model.safetensors and never reads an index beside it: give the
+        # backbone a shard name so the index (and with it the MTP shard) is what gets read
+        single = os.path.join(out, "model.safetensors")
+        if os.path.exists(single):
+            os.rename(single, os.path.join(out, "model-backbone.safetensors"))
         index = {"metadata": {}, "weight_map": {}}
         for shard in glob.glob(os.path.join(out, "*.safetensors")):
             if os.path.basename(shard) == "model-mtp.safetensors":
