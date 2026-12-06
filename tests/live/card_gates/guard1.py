@@ -1,5 +1,6 @@
 """Guard 1: a logic puzzle at high effort, T=1.0 / top_p=0.95. Passes when it stops on its own with
-the right word (dog), no 12-gram repeated more than 3 times in the reasoning, no foreign script."""
+the right word (dog), no 12-gram of its own repeated more than 3 times in the reasoning (quotes of
+the puzzle text do not count), no foreign script."""
 import collections
 import re
 import sys
@@ -15,7 +16,9 @@ P = ('A teacher writes six words on a board: "cat dog has max dim tag." She give
 r = chat([{"role": "user", "content": P}], max_tokens=24000, temperature=1.0, top_p=0.95, think="high")
 rs, ans = reasoning(r), content(r)
 w = rs.split()
-grams = collections.Counter(" ".join(w[i:i + 12]) for i in range(max(0, len(w) - 11)))
+# a 12-gram quoted from the puzzle is the model re-reading the premise, not a loop
+quoted = {" ".join(P.split()[i:i + 12]) for i in range(max(0, len(P.split()) - 11))}
+grams = collections.Counter(g for g in (" ".join(w[i:i + 12]) for i in range(max(0, len(w) - 11))) if g.strip('"') not in quoted and g not in quoted)
 rep = max(grams.values()) if grams else 0
 foreign = len(re.findall(r"[぀-ヿ㐀-鿿가-힯Ѐ-ӿ؀-ۿ]", rs + ans))
 fin = r["choices"][0]["finish_reason"]
