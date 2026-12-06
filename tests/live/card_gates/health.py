@@ -28,8 +28,9 @@ check("/health 200", code == 200, body.decode()[:160])
 code, body = get("/v1/models")
 check("/v1/models", code == 200, body.decode()[:200])
 s = stats()
+kv = s.get("kv") or {}  # null while the engine has not published its pools yet
 check("/v1/stats", "model" in s, f"modalities={s['model'].get('input_modalities')} ctx={s['model'].get('ctx')} "
-      f"kv_pages={s['kv']['total_pages']}x{s['kv']['page_size']}")
+      f"kv_pages={kv.get('total_pages')}x{kv.get('page_size')}")
 unit = os.environ.get("FT_UNIT")
 if unit:
     st = subprocess.run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "NRestarts"], capture_output=True, text=True).stdout
