@@ -21,6 +21,11 @@ def ask(p):
 
 alone = [ask(p) for p in PROMPTS[:N]]
 print("alone:", [len(a) for a in alone], "chars", flush=True)
+# the baseline: is greedy decoding even repeatable with nothing else running? If solo runs already
+# differ, the batched differences below are not a batching effect.
+again = [ask(p) for p in PROMPTS[:N]]
+solo_same = sum(a == b for a, b in zip(alone, again))
+print(f"solo vs solo: {solo_same}/{N} identical", flush=True)
 bad = 0
 for rnd in range(ROUNDS):
     out = [None] * N
@@ -38,5 +43,5 @@ for rnd in range(ROUNDS):
             bad += 1
             k = next((j for j, (a, b) in enumerate(zip(out[i], alone[i])) if a != b), min(len(out[i]), len(alone[i])))
             print(f"round {rnd} prompt {i}: DIFFERS at char {k} of {len(alone[i])}", flush=True)
-print("RESULT", "PASS" if bad == 0 else f"FAIL ({bad} of {N * ROUNDS} differ)", flush=True)
+print("RESULT", "PASS" if bad == 0 else f"FAIL ({bad} of {N * ROUNDS} differ; solo repeat {solo_same}/{N} identical)", flush=True)
 sys.exit(0 if bad == 0 else 1)
