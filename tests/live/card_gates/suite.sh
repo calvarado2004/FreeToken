@@ -6,7 +6,7 @@
 #   tests/live/card_gates/suite.sh LABEL [steps...]
 #
 # Steps (default: all, in this order):
-#   build     ft unit tests for the card (pytest PYTEST_TARGETS), bash -n / py_compile of the launcher and gates
+#   build     ft unit tests for the card (pytest PYTEST_TARGETS, not the slow multi-GPU ones), bash -n / py_compile of the launcher and gates
 #   health    /health, /v1/models, /v1/stats, unit active, MemAvailable, web UI gauges (FT_PERF_URL)
 #   accuracy  count100, script_probe (>=20K sampled tokens), guard1, batch_identity 2x3 and 4x2
 #   needles   needle_ladder over NEEDLES (cold, cached=0)
@@ -47,7 +47,8 @@ for step in $STEPS; do
   say "== $step"
   case $step in
     build)
-      run pytest   900 "${PYTEST:-$REPO/.venv/bin/python -m pytest}" -q ${PYTEST_TARGETS:-$REPO/tests/models/qwen4_exp $REPO/tests/ops/test_qwen4_launcher.py $REPO/tests/spec}
+      # -m "not slow": the multi-GPU equivalence tests need the cards the live server holds; run them with the card down
+      run pytest   900 ${PYTEST:-$REPO/.venv/bin/python -m pytest} -q -m "not slow" ${PYTEST_TARGETS:-$REPO/tests/models/qwen4_exp $REPO/tests/ops/test_qwen4_launcher.py $REPO/tests/spec}
       run syntax   30  bash -c "bash -n '$REPO/scripts/freetoken-qwen4.sh' && bash -n '$HERE/suite.sh' && $PY -m py_compile '$HERE'/*.py && echo syntax OK" ;;
     health)   run health 90 "$PY" health.py ;;
     accuracy)
