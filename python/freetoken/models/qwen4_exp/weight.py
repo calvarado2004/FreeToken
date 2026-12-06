@@ -307,7 +307,25 @@ def iter_weights(
 
 # routed experts: expert_pieces.iter_extra_layer_expert_pieces
 _MTP_EXPERTS_PREFIX = "mtp.layers.0.mlp.experts."
-_MTP_EXPERT_RE = re.compile(re.escape(_MTP_EXPERTS_PREFIX) + r"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)|(?P<stacked>gate_up|down)_proj)$")
+
+
+def _mtp_expert_re(scale: str) -> re.Pattern[str]:
+    """Per-expert projections with their block-fp8 scale (``scale``: the dialect's stored name), or the stacked bf16 pair."""
+    return re.compile(
+        re.escape(_MTP_EXPERTS_PREFIX)
+        + rf"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|{re.escape(scale)})|(?P<stacked>gate_up|down)_proj)$"
+    )
+
+
+def _mtp_expert_scale_name() -> str:
+    """The block-fp8 scale tensor's stored name: ``weight_scale_inv`` (official FP8) or ``weight_scale`` (llm-compressor)."""
+    quant = get_quant_config()
+    if quant is None or QuantKind.FP8_BLOCK not in quant.STORAGE:
+        return "weight_scale_inv"
+    return quant.stored_tensors(QuantKind.FP8_BLOCK)["weight_scale_inv"].name
+
+
+_MTP_EXPERT_RE = _mtp_expert_re("weight_scale_inv")
 
 
 def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
@@ -339,13 +357,16 @@ def iter_mtp_expert_pieces(model_path: str):
     """The MTP head's routed experts: the stacked bf16 pair, or per-expert projections with their block-fp8 scales."""
     from freetoken.moe.expert_pieces import iter_extra_layer_expert_pieces
 
+    scale = _mtp_expert_scale_name()
+    key_re = _mtp_expert_re(scale)
+
     def locate(name: str):
-        m = _MTP_EXPERT_RE.match(name)
+        m = key_re.match(name)
         if m is None:
             return None
         if m["stacked"]:
             return None, m["stacked"]
-        return int(m["expert"]), m["proj"] + ("_scale" if m["kind"] == "weight_scale_inv" else "")
+        return int(m["expert"]), m["proj"] + ("_scale" if m["kind"] == scale else "")
 
     return iter_extra_layer_expert_pieces(model_path, _MTP_EXPERTS_PREFIX, locate)
 
