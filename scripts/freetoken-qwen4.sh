@@ -52,6 +52,8 @@ KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-bfloat16}"
 MAMBA_SSM_CACHE_DTYPE="${MAMBA_SSM_CACHE_DTYPE:-float32}"
 PLE_BACKEND="${PLE_BACKEND:-disk}"
+# report cached prompt tokens in usage, so clients (and the card gates) can see prefix reuse
+CACHE_REPORT="${CACHE_REPORT:-1}"
 SPECULATIVE_MTP="${SPECULATIVE_MTP:-0}"
 SPECULATIVE_NUM_STEPS="${SPECULATIVE_NUM_STEPS:-3}"
 LOG="${LOG:-/tmp/freetoken-qwen4.log}"
@@ -122,6 +124,7 @@ build_serve_cmd() {
         ${cache_geometry[@]+"${cache_geometry[@]}"}
         ${spec[@]+"${spec[@]}"}
     )
+    [ "$CACHE_REPORT" = "1" ] && SERVE_CMD+=(--enable-cache-report)
 }
 
 cmd_print_cmd() {
