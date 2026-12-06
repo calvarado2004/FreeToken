@@ -38,7 +38,6 @@ IGNORE = ["lm_head"]
 def _tiny_model_dir(model: str, out: str) -> str:
     """A 2-layer random-init copy of ``model``'s architecture with 4 experts, for smoke tests."""
     import torch
-    from llmcompressor.utils import load_context
     from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
 
     config = AutoConfig.from_pretrained(model, trust_remote_code=True)
@@ -63,14 +62,50 @@ def _tiny_model_dir(model: str, out: str) -> str:
     if hasattr(config, "vision_config") and config.vision_config is not None:
         config.vision_config.depth = 1
     torch.manual_seed(0)
-    with load_context(Qwen4MoeForConditionalGeneration, load_mtp=True):  # build the MTP head too
-        tiny = Qwen4MoeForConditionalGeneration(config).to(torch.bfloat16)
-    if not hasattr(tiny, "mtp"):
-        raise SystemExit("the tiny model was built without its MTP head")
+    tiny = Qwen4MoeForConditionalGeneration(config).to(torch.bfloat16)
     os.makedirs(out, exist_ok=True)
     tiny.save_pretrained(out)
     AutoProcessor.from_pretrained(model, trust_remote_code=True).save_pretrained(out)
+    # A model built from a config has no MTP head (llm-compressor attaches it in from_pretrained, from
+    # the checkpoint's mtp.* tensors), so give the tiny checkpoint the real head cut to its experts.
+    _write_tiny_mtp(model, out, text.num_experts)
     return out
+
+
+def _write_tiny_mtp(model: str, out: str, num_experts: int) -> None:
+    """The source checkpoint's ``mtp.*`` tensors, routed experts and router cut to ``num_experts``, as an extra indexed shard of ``out``."""
+    import glob
+
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    with open(os.path.join(model, "model.safetensors.index.json"), encoding="utf-8") as fh:
+        source = json.load(fh)["weight_map"]
+    mtp = {}
+    for name in sorted(n for n in source if n.startswith("mtp.")):
+        with safe_open(os.path.join(model, source[name]), framework="pt") as f:
+            t = f.get_tensor(name)
+        if ".mlp.experts." in name or name.endswith(".mlp.gate.weight"):
+            t = t[:num_experts]
+        mtp[name] = t.contiguous()
+    if not mtp:
+        raise SystemExit(f"{model} has no mtp.* tensors")
+    save_file(mtp, os.path.join(out, "model-mtp.safetensors"), metadata={"format": "pt"})
+
+    index_path = os.path.join(out, "model.safetensors.index.json")
+    if os.path.exists(index_path):
+        with open(index_path, encoding="utf-8") as fh:
+            index = json.load(fh)
+    else:
+        index = {"metadata": {}, "weight_map": {}}
+        for shard in glob.glob(os.path.join(out, "*.safetensors")):
+            if os.path.basename(shard) == "model-mtp.safetensors":
+                continue
+            with safe_open(shard, framework="pt") as f:
+                index["weight_map"].update({k: os.path.basename(shard) for k in f.keys()})
+    index["weight_map"].update({k: "model-mtp.safetensors" for k in mtp})
+    with open(index_path, "w", encoding="utf-8") as fh:
+        json.dump(index, fh, indent=2)
 
 
 def main() -> None:
