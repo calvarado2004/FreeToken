@@ -5,7 +5,7 @@
 # the verify and the MTP draft steps replayed as CUDA graphs. It runs the wip/glm53-mtp checkout at
 # /home/carlos/freetoken/glm53-mtp with that checkout's own venv.
 #
-# Install without enabling it -- the FreeToken Model Administrator owns which inference unit runs:
+# Install without enabling it -- the Lenovo ThinkStation LLM Admin owns which inference unit runs:
 #   sudo install -m 0644 deploy/systemd/freetoken-glm53-mtp.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #
