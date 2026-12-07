@@ -2,8 +2,8 @@
 Description=FreeToken Qwen4-35B-A3B FP8B, TP 4 over the RTX A4000s + NUMA CPU experts
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=/home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh
-ConditionPathExists=/home/carlos/FreeToken-qwen4/.venv/bin/ft
+ConditionPathExists=/home/carlos/freetoken/qwen4/scripts/freetoken-qwen4.sh
+ConditionPathExists=/home/carlos/freetoken/qwen4/.venv/bin/ft
 ConditionPathExists=/home/carlos/models/Qwen4-35B-A3B-FP8B/config.json
 ConditionPathExists=/etc/ssl/levelg.io/fullchain.pem
 ConditionPathExists=/etc/ssl/levelg.io/privkey.pem
@@ -12,11 +12,11 @@ ConditionPathExists=/etc/ssl/levelg.io/privkey.pem
 Type=forking
 User=carlos
 Group=carlos
-WorkingDirectory=/home/carlos/FreeToken-qwen4
+WorkingDirectory=/home/carlos/freetoken/qwen4
 PIDFile=/tmp/freetoken-qwen4.pid
 
 Environment="HOME=/home/carlos"
-Environment="FT_DIR=/home/carlos/FreeToken-qwen4"
+Environment="FT_DIR=/home/carlos/freetoken/qwen4"
 Environment="MODEL=/home/carlos/models/Qwen4-35B-A3B-FP8B"
 Environment="LOG=/tmp/freetoken-qwen4.log"
 Environment="PIDFILE=/tmp/freetoken-qwen4.pid"
@@ -37,9 +37,9 @@ Environment="KV_RESERVE_TOKENS=614400"
 Environment="SPECULATIVE_MTP=1"
 Environment="FREETOKEN_LOG_TO_STDOUT=1"
 
-ExecStart=/usr/bin/bash /home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh start
-ExecStop=/usr/bin/bash /home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh kill
-ExecStopPost=-/usr/bin/bash /home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh kill
+ExecStart=/usr/bin/bash /home/carlos/freetoken/qwen4/scripts/freetoken-qwen4.sh start
+ExecStop=/usr/bin/bash /home/carlos/freetoken/qwen4/scripts/freetoken-qwen4.sh kill
+ExecStopPost=-/usr/bin/bash /home/carlos/freetoken/qwen4/scripts/freetoken-qwen4.sh kill
 
 TimeoutStartSec=3000
 TimeoutStopSec=30

@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-FT_DIR="${FT_DIR:-$HOME/FreeToken-qwen4}"
+FT_DIR="${FT_DIR:-$HOME/freetoken/qwen4}"
 MODEL="${MODEL:-$HOME/models/Qwen4-35B-A3B-FP8B}"
 MODEL_LABEL="${MODEL_LABEL:-Qwen4-35B-A3B FP8B}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
