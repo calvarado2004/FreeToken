@@ -240,10 +240,13 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
         # verify steps run on the decode part; a prefill part that captures on device serves them better
         logger.info_rank0(f"speculative decoding: attention backend {config.attention_backend} -> {parts[0]}")
         override("attention_backend", parts[0])
+    elif graph == "none" and config.cuda_graph_max_bs == 0:
+        # no graphs at all: an eager verify runs each request's rows through the backend's extend path
+        logger.info_rank0(f"speculative decoding: {config.attention_backend} verifies eagerly (CUDA graphs are off)")
     elif graph == "none":
         raise ValueError(
             f"speculative decoding needs a decode attention backend that captures multi-row graphs "
-            f"(fa, triton or fi), got {config.attention_backend!r}"
+            f"(fa, triton or fi), got {config.attention_backend!r}; --cuda-graph-max-bs 0 verifies eagerly instead"
         )
 
 
