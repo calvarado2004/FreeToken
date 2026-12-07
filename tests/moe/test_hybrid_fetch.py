@@ -54,6 +54,20 @@ def test_explicit_hybrid_fetch_fraction_rejects_invalid_programmatic_config(frac
         engine._resolve_hybrid_fetch(config, cache)
 
 
+
+def test_new_prefill_fence_supersedes_old_release_events():
+    # A verify-graph capture must not wait on release events the eager warm-up recorded.
+    cache = object.__new__(OffloadMoeCache)
+    cache.prefill_overlap = True
+    cache.prefill_copy_stream = None
+    cache.prefill_hit_d2d = False
+    cache._prefill_buffer_has_release_event = [True, True]
+
+    cache.begin_prefill()
+
+    assert cache._prefill_buffer_has_release_event == [False, False]
+
+
 def _balanced_fetch(num_missing: int, frac_q16: int) -> int:
     """Reference split: F ~ frac * misses, rounded to whichever integer neighbor
     minimizes the slower overlapped side (fetch ~ F*(1-frac), CPU ~ (M-F)*frac)."""
