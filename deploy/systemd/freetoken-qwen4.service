@@ -33,6 +33,8 @@ Environment="MOE_STRATEGY=hybrid"
 Environment="MEMORY_RATIO=0.92"
 Environment="MAX_RUNNING_REQUESTS=4"
 Environment="KV_RESERVE_TOKENS=614400"
+# MTP drafting, 3 steps: one stream 108 tok/s chat, 142 code (86-88 without); 4 streams 198 vs 215 aggregate
+Environment="SPECULATIVE_MTP=1"
 Environment="FREETOKEN_LOG_TO_STDOUT=1"
 
 ExecStart=/usr/bin/bash /home/carlos/FreeToken-qwen4/scripts/freetoken-qwen4.sh start
