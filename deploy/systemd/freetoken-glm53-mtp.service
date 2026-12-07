@@ -3,9 +3,9 @@
 # Same serving setup as freetoken-glm53.service plus the checkpoint's MTP layer as the drafter:
 # up to 4 draft tokens per block, the verify width chosen per block from the drafts' confidence,
 # the verify and the MTP draft steps replayed as CUDA graphs. It runs the wip/glm53-mtp checkout at
-# /home/carlos/FreeToken-glm-mtp (Python sources and kernels) with the main checkout's venv.
+# /home/carlos/freetoken/glm53-mtp with that checkout's own venv.
 #
-# Install without enabling it -- the toggle switcher owns which inference unit runs:
+# Install without enabling it -- the FreeToken Model Administrator owns which inference unit runs:
 #   sudo install -m 0644 deploy/systemd/freetoken-glm53-mtp.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #
@@ -17,8 +17,8 @@
 Description=FreeToken GLM-5.3-Flash NVFP4 TP4 + MTP (4x RTX A4000)
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=/home/carlos/FreeToken-glm-mtp/scripts/freetoken-glm53.sh
-ConditionPathExists=/home/carlos/FreeToken/.venv/bin/ft
+ConditionPathExists=/home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.sh
+ConditionPathExists=/home/carlos/freetoken/glm53-mtp/.venv/bin/ft
 ConditionPathExists=/home/carlos/models/GLM-5.3-Flash-NVFP4/config.json
 ConditionPathExists=/etc/ssl/levelg.io/fullchain.pem
 ConditionPathExists=/etc/ssl/levelg.io/privkey.pem
@@ -27,12 +27,11 @@ ConditionPathExists=/etc/ssl/levelg.io/privkey.pem
 Type=forking
 User=carlos
 Group=carlos
-WorkingDirectory=/home/carlos/FreeToken
+WorkingDirectory=/home/carlos/freetoken/glm53-mtp
 PIDFile=/tmp/freetoken-glm53-mtp.pid
 
 Environment="HOME=/home/carlos"
-Environment="FT_DIR=/home/carlos/FreeToken"
-Environment="PYTHONPATH=/home/carlos/FreeToken-glm-mtp/python"
+Environment="FT_DIR=/home/carlos/freetoken/glm53-mtp"
 Environment="MODEL=/home/carlos/models/GLM-5.3-Flash-NVFP4"
 Environment="MODEL_LABEL=GLM-5.3-Flash NVFP4 + MTP"
 Environment="LOG=/tmp/freetoken-glm53-mtp.log"
@@ -56,9 +55,9 @@ Environment="SPECULATIVE_MTP=1"
 Environment="SPECULATIVE_MTP_STEPS=4"
 Environment="FREETOKEN_LOG_TO_STDOUT=1"
 
-ExecStart=/usr/bin/bash /home/carlos/FreeToken-glm-mtp/scripts/freetoken-glm53.sh start
-ExecStop=/usr/bin/bash /home/carlos/FreeToken-glm-mtp/scripts/freetoken-glm53.sh kill
-ExecStopPost=-/usr/bin/bash /home/carlos/FreeToken-glm-mtp/scripts/freetoken-glm53.sh kill
+ExecStart=/usr/bin/bash /home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.sh start
+ExecStop=/usr/bin/bash /home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.sh kill
+ExecStopPost=-/usr/bin/bash /home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.sh kill
 
 TimeoutStartSec=3000
 TimeoutStopSec=30
