@@ -69,7 +69,9 @@ ExecStop=/usr/bin/bash /home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.
 ExecStopPost=-/usr/bin/bash /home/carlos/freetoken/glm53-mtp/scripts/freetoken-glm53.sh kill
 
 TimeoutStartSec=3000
-TimeoutStopSec=30
+# ExecStop is the script's kill: SIGKILL every rank, then wait for the pinned host banks to be
+# reclaimed. Past this, systemd kills the cgroup itself and marks the unit failed.
+TimeoutStopSec=180
 KillMode=control-group
 SendSIGKILL=yes
 Restart=on-failure
