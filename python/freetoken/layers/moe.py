@@ -356,10 +356,13 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
-        if getattr(get_global_ctx().batch, "speculative", False) and cache.decode_target == "hybrid":
-            # A speculative verify is a few rows per request on the decode critical path:
-            # streaming whole layers for it costs far more than the capped hybrid fetch
-            # (same rule as DeepseekV4's MoE, models/deepseek_v4/moe.py).
+        if getattr(get_global_ctx().batch, "speculative", False):
+            # A speculative verify is a few rows per request on the decode critical path,
+            # and it is replayed from a CUDA graph. Whole-layer streaming costs far more
+            # than the on-demand slot fetch for a handful of rows, and it is not
+            # capturable (buffer invalidation indexes with a data-dependent mask). The
+            # decode path has fixed shapes on every target -- hybrid, cpu and plain gpu
+            # offload alike -- so every verify takes it.
             return self._decode_routed(hidden_states, topk_weights, topk_ids)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
