@@ -136,21 +136,16 @@ def _swa_page_size(config: Any) -> int:
     return spec.page_size if spec is not None else 1
 
 
-def _spec_doc(tr: "StatsTracker") -> dict | None:
-    """Speculative-decoding totals since the engine started, or None before any verify block
-    ran (no drafter, or none used yet). mean_acceptance_length counts the target's own token,
-    so plain decode would read 1.0 and a block of k accepted drafts reads k + 1."""
-    blocks = tr.spec_blocks_total
-    if blocks <= 0:
+def _speculative_doc(tr: "StatsTracker") -> dict | None:
+    """Speculative-decoding totals since the engine started, None before any verify block ran.
+    Same shape every FreeToken card serves: accepted / drafted tokens, verify blocks (one per
+    request per verify step) and, per draft position i, the blocks that kept draft i."""
+    if tr.spec_blocks_total <= 0:
         return None
-    drafted, accepted = tr.spec_draft_tokens_total, tr.spec_accepted_tokens_total
     return {
-        "blocks": blocks,
-        "draft_tokens": drafted,
-        "accepted_tokens": accepted,
-        "acceptance_rate": round(accepted / drafted, 4) if drafted else 0.0,
-        "mean_acceptance_length": round(1 + accepted / blocks, 3),
-        # blocks whose draft i was accepted; / blocks gives the acceptance at each position
+        "accepted_tokens": tr.spec_accepted_tokens_total,
+        "drafted_tokens": tr.spec_draft_tokens_total,
+        "blocks": tr.spec_blocks_total,
         "accepted_per_position": list(tr.spec_accepted_per_position_total),
     }
 
@@ -194,7 +189,8 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
             "decode_tps": round(tr.decode_tps(), 1),
             "prefill_tps": round(tr.prefill_tps(), 1),
         },
-        "spec": _spec_doc(tr),
+        # cumulative since the engine started; None until a speculative block ran
+        "speculative": _speculative_doc(tr),
         "requests": {
             "active": tr.active,
             "completed": tr.completed,

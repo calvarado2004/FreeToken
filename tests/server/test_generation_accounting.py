@@ -297,13 +297,13 @@ def _stats_state(tracker):
     return SimpleNamespace(stats=tracker, config=config, cache_pools=None)
 
 
-def test_stats_spec_is_null_without_a_drafter():
+def test_stats_speculative_is_null_without_a_drafter():
     from freetoken.server.stats import StatsTracker, build_stats
 
-    assert build_stats(_stats_state(StatsTracker()), 0, 0)["spec"] is None
+    assert build_stats(_stats_state(StatsTracker()), 0, 0)["speculative"] is None
 
 
-def test_stats_spec_reports_the_scheduler_totals_from_the_latest_reply():
+def test_stats_speculative_reports_the_scheduler_totals_from_the_latest_reply():
     from freetoken.server.stats import StatsTracker, build_stats
 
     tracker = StatsTracker()
@@ -315,7 +315,6 @@ def test_stats_spec_reports_the_scheduler_totals_from_the_latest_reply():
                               spec_accepted_per_position_total=[10, 8, 6]))
     # a reply that carries no spec totals (a prompt reply) leaves them alone
     tracker.observe(UserReply(uid=2, incremental_output="", finished=False, prompt_tokens_delta=5))
-    spec = build_stats(_stats_state(tracker), 0, 0)["spec"]
-    assert spec == {"blocks": 10, "draft_tokens": 30, "accepted_tokens": 24,
-                    "acceptance_rate": 0.8, "mean_acceptance_length": 3.4,
+    spec = build_stats(_stats_state(tracker), 0, 0)["speculative"]
+    assert spec == {"accepted_tokens": 24, "drafted_tokens": 30, "blocks": 10,
                     "accepted_per_position": [10, 8, 6]}
