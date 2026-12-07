@@ -81,6 +81,10 @@ def _draft_entry(config) -> tuple[str, str]:
 
 
 class DFlashProposer(Proposer):
+    # the draft is replicated on every rank (DFlash2DraftModel.load builds it at TP=1); only the
+    # target's embedding and head, which every rank runs in step, communicate
+    supports_tp = True
+
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
         # one forward drafts [bonus, mask x k], and the draft is trained on blocks of block_size

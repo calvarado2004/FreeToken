@@ -127,7 +127,11 @@ class DFlash2DraftModel(BaseOP):
             if not isinstance(quant, NoQuantConfig):
                 raise ValueError(f"{model_path}: quantized safetensors DFlash drafts are not supported; use the GGUF release, whose packed ggml types load natively")
             weights = iter_weights(model_path, device)
-        with torch.device("meta"), torch_dtype(dtype):
+        from freetoken.distributed.info import replicated_tp
+
+        # under TP every rank keeps the whole draft (~2 GiB) and drafts the same block: the draft's own
+        # layers never communicate, and SpecRunner hands every rank rank 0's drafts
+        with torch.device("meta"), torch_dtype(dtype), replicated_tp():
             draft = cls(config, target_model, quant)
         expected = draft.state_dict()
         float_qkv = all(layer.self_attn.qkv_proj.quant_method.kind is QuantKind.NONE for layer in draft.layers.op_list)
