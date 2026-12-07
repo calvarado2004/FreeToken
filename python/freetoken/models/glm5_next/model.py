@@ -40,6 +40,7 @@ from .vision import Glm5NextVisionModel
 
 if TYPE_CHECKING:
     from freetoken.message import MMItem
+    from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
 
 
@@ -109,7 +110,10 @@ class Glm5NextDecoderLayer(BaseOP):
         residual: torch.Tensor | None,
         post: torch.Tensor | None,
         comb: torch.Tensor | None,
+        features: "FeatureSink | None" = None,
     ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """``features`` takes the previous layer's output: the residual streams this layer's first
+        fused kernel completes (the previous layer's deferred hc_post), so a tap costs no extra mix."""
         if post is None:
             if residual is None:
                 residual = hc_expand(x, self._n)
@@ -121,6 +125,8 @@ class Glm5NextDecoderLayer(BaseOP):
                 x, residual, post, comb,
                 self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
             )
+            if features is not None:
+                features.layer_output(self._layer_id - 1, residual.reshape(residual.shape[0], -1), num_streams=self._n)
         x = self.input_layernorm.forward(x)
         x = self.self_attn.forward(x)
 
@@ -151,10 +157,21 @@ class Glm5NextModel(BaseOP):
         self.norm = RMSNorm(size=config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = embed_input_ids(self.embed_tokens, input_ids, get_global_ctx().batch)
+        batch = get_global_ctx().batch
+        x = embed_input_ids(self.embed_tokens, input_ids, batch)
         residual = post = comb = None
-        for layer in self.layers.op_list:
-            x, residual, post, comb = layer.forward(x, residual, post, comb)
+        # A speculative draft taps layer i's output -- the mHC residual streams after its
+        # hc_post, which layer i+1's first fused kernel completes; the sink averages the
+        # streams (hc_contract), matching the DFlash 2 reference capture.
+        features = getattr(batch, "features", None)
+        wanted = features.wanted_layers if features is not None else ()
+        layers = self.layers.op_list
+        assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
+        for i, layer in enumerate(layers):
+            tap = features if i - 1 in wanted else None
+            x, residual, post, comb = layer.forward(x, residual, post, comb, tap)
+        if features is not None:
+            features.final_hidden(x)
         return self.norm.forward(x)
 
 

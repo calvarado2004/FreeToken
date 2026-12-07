@@ -2051,6 +2051,12 @@ class Engine:
         """Commit each verified request's first ``counts`` tokens (row i of ``out`` is reqs[i]) to the target's per-request state."""
         if self.linear_state_pool is not None and self.linear_state_pool.verify_scratch is not None:
             self.linear_state_pool.commit_verify([gdn_slot(r) for r in reqs], counts)
+        # attention backends that keep per-request state outside the paged KV (the kpool tail rings)
+        backends = {id(b): b for b in (self.attn_backend, getattr(self.attn_backend, "prefill_backend", None), getattr(self.attn_backend, "decode_backend", None)) if b is not None}
+        for backend in backends.values():
+            commit = getattr(backend, "commit_verify", None)
+            if commit is not None:
+                commit(reqs, counts)
         for req, n, tokens in zip(reqs, counts, out):
             if req.output_token_counts is not None:
                 req.output_token_counts.scatter_add_(0, tokens[:n], req.output_token_counts.new_ones(n))

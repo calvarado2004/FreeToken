@@ -45,6 +45,10 @@ class Glm5NextDSABackend(DSAAttnBackend):
     def __init__(self, config: "ModelConfig") -> None:
         super().__init__(config)
         self._slots_buf: torch.Tensor | None = None  # static graph buffer for ring_slots
+        # verify only: index slot -> (ring before the verify [bs, kp, Di] k and gate, the rows' k and gate),
+        # plus the rows' positions; commit_verify rebuilds each ring from them
+        self._verify_rings: dict = {}
+        self._verify_positions: torch.Tensor | None = None
         if self.dsa_enabled:
             from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
 
@@ -166,6 +170,16 @@ class Glm5NextDSABackend(DSAAttnBackend):
         slot = self._idx_slot[layer_id]
         tail_k, tail_g = self.kvcache.tail_k(slot), self.kvcache.tail_gate(slot)
         plan = self._plan_kpool_writes(md, batch, slot)
+        if batch.phase == "verify":
+            # The verify's rejected rows land in the ring too (its last kp rows survive), and they
+            # overwrite residues the accepted rows' pool still needs: keep the ring as it was and the
+            # rows, so commit_verify rebuilds the ring from the accepted rows only.
+            ring = plan.ring_slots
+            self._verify_rings[slot] = (
+                tail_k.index_select(0, ring), tail_g.index_select(0, ring), k.clone(), gate.clone(),
+            )
+            self._verify_positions = batch.positions.to(torch.int64)
+            self._verify_span = batch.rows_per_req
         kpool_compress_store(
             k, gate,
             tail_k.view(-1, k.shape[-1]), tail_g.view(-1, k.shape[-1]),
@@ -178,6 +192,36 @@ class Glm5NextDSABackend(DSAAttnBackend):
         # exactly the ones a straddling group just consumed.
         qsa_store_rows(tail_k, plan.ring_rows, k)
         qsa_store_rows(tail_g, plan.ring_rows, gate)
+
+    def commit_verify(self, reqs, counts) -> None:
+        """Rebuild each verified request's tail ring: the ring from before the verify, then the
+        last (up to kp) accepted rows at their ``pos % kp`` residues. A pooled slab entry a
+        rejected row closed lives at a rejected token's slot and is rewritten when the real
+        token closes that pool, so the slab needs nothing."""
+        if not self._verify_rings:
+            return
+        kp = self.kpool
+        n = len(reqs)
+        span = self._verify_span
+        positions = self._verify_positions[: n * span].view(n, span)[:, 0].tolist()
+        dst, src = [], []
+        for i, (req, c) in enumerate(zip(reqs, counts)):
+            for j in range(max(0, c - kp), c):
+                dst.append(req.table_idx * kp + (positions[i] + j) % kp)
+                src.append(i * span + j)
+        device = self._verify_positions.device
+        tables = torch.tensor([r.table_idx for r in reqs], dtype=torch.int64, device=device)
+        dst_t = torch.tensor(dst, dtype=torch.int64, device=device)
+        src_t = torch.tensor(src, dtype=torch.int64, device=device)
+        for slot, (pre_k, pre_g, rows_k, rows_g) in self._verify_rings.items():
+            tail_k, tail_g = self.kvcache.tail_k(slot), self.kvcache.tail_gate(slot)
+            tail_k.index_copy_(0, tables, pre_k[:n])
+            tail_g.index_copy_(0, tables, pre_g[:n])
+            di = tail_k.shape[-1]
+            tail_k.view(-1, di).index_copy_(0, dst_t, rows_k.index_select(0, src_t).to(tail_k.dtype))
+            tail_g.view(-1, di).index_copy_(0, dst_t, rows_g.index_select(0, src_t).to(tail_g.dtype))
+        self._verify_rings.clear()
+        self._verify_positions = None
 
     # ----- selection: pools -> token rows + tail ------------------------------------------
     def _expand_and_tail(

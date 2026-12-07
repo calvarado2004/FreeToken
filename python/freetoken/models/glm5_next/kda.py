@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
+from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.distributed import get_tp_info
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated, LinearRowParallel
 from freetoken.utils import div_even, nvtx_annotate
@@ -143,6 +143,8 @@ class Glm5NextKDA(BaseOP):
                 lower_bound=self.lower_bound,
                 scale=self.scale,
             )
+        elif getattr(batch, "phase", None) == "verify":
+            core_out = self._verify(conv_in, g1, b, pool, li, fla, dtype)
         else:
             x = conv_in.transpose(0, 1).contiguous()  # [conv_dim, total]
             mixed = causal_conv1d_varlen(
@@ -189,6 +191,55 @@ class Glm5NextKDA(BaseOP):
         core_out = core_out.reshape(-1, d)
         out = self.o_norm.forward(core_out, g2.reshape(-1, d)).reshape(total, -1)
         return self.o_proj.forward(out.to(dtype))
+
+    def _verify(self, conv_in, g1, b, pool, li, fla, dtype) -> torch.Tensor:
+        """Speculative verify over equal anchor + drafts spans: every row's output as decode would give it.
+
+        The conv rolls the live window as if every row were accepted and parks each row's window in the
+        scratch; the recurrence reads the live state and writes it back after the ANCHOR row only (row 0 is
+        always kept; the draft rows' indices are -1), and every row's inputs go to the scratch for
+        ``KDAVerifyScratch.commit`` to replay the accepted ones. Fixed shapes, no host sync.
+        """
+        h, d, p = self.num_heads, self.head_dim, self.proj_size
+        total = conv_in.shape[0]
+        scratch = fla.verify_scratch
+        scratch.layers[li] = self
+        bs = fla.cu_seqlens.numel() - 1
+        span = total // bs
+        x = conv_in.reshape(bs, span, -1).transpose(1, 2)
+        mixed = causal_conv1d_verify(x, pool.conv_states[li], self._conv_weight(), fla.cache_indices, scratch.conv_window[li])
+        mixed = mixed.transpose(1, 2).reshape(total, -1)
+        q, k, v = (t.reshape(1, total, h, d).to(dtype) for t in torch.split(mixed, [p, p, p], dim=-1))
+        scratch.stash_rows(li, k[0], v[0], g1, b)
+        indices = torch.full((bs, span), -1, dtype=torch.int32, device=conv_in.device)
+        indices[:, 0] = fla.cache_indices
+        core_out, _ = _fused_recurrent(
+            q, k, v,
+            g=g1.view(1, total, h, d),
+            beta=b.view(1, total, h),
+            state_pool=pool.recurrent_states[li],
+            indices=indices,
+            cu_seqlens=fla.cu_seqlens,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+        )
+        return core_out
+
+    def replay(self, k, v, g, beta, state_pool, indices, cu_seqlens) -> None:
+        """Advance live states over accepted verify rows (``indices``: read at column 0, write at each
+        sequence's last row, -1 elsewhere); the outputs are discarded, so k stands in for q."""
+        _fused_recurrent(
+            k, k, v, g=g, beta=beta,
+            state_pool=state_pool,
+            indices=indices,
+            cu_seqlens=cu_seqlens,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+        )
 
 
 def _fused_recurrent(

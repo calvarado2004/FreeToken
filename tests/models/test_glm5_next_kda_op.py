@@ -258,3 +258,59 @@ def test_chunked_prefill_continuation(monkeypatch):
     _assert_close(out1, ref_out[T0:], "chunk1 out")
     _assert_close(pool.recurrent_states[0, 1], ref_h, "final state")
     _assert_close(pool.conv_states[0, 1], ref_conv, "final conv state")
+
+
+@pytest.mark.parametrize("counts", [[1, 4], [5, 2], [3, 5]])
+def test_verify_then_commit_matches_decode(monkeypatch, counts):
+    """A speculative verify over anchor + drafts gives every row decode's output, and
+    committing the first c rows leaves the live conv + recurrent state exactly where c
+    decode steps leave it (KDAVerifyScratch replay), per request, with live slots that
+    differ from the verify rows."""
+    from freetoken.kvcache.linear_state_pool import KDAVerifyScratch
+
+    span, slots = 5, [3, 1]
+    bs = len(slots)
+    op = _make_op(seed=4)
+    torch.manual_seed(14)
+    prefix = torch.randn(bs, 9, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    rows = torch.randn(bs, span, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    slot_t = torch.tensor(slots, dtype=torch.int32, device="cuda")
+
+    def prefilled_pool():
+        pool = _make_pool()
+        cu = torch.tensor([0, 9, 18], dtype=torch.int32, device="cuda")
+        batch = SimpleNamespace(is_decode=False, fla_metadata=_fla(
+            cu, slot_t, torch.tensor([False, False], device="cuda"), slot_t.long()))
+        _patch_ctx(monkeypatch, pool, batch)
+        op.forward(prefix.reshape(-1, HIDDEN))
+        return pool
+
+    # reference: decode step by step, both requests per step
+    pool = prefilled_pool()
+    dec_out, per_step = [], []
+    for t in range(span):
+        batch = SimpleNamespace(is_decode=True, fla_metadata=_fla(
+            torch.arange(bs + 1, dtype=torch.int32, device="cuda"), slot_t))
+        _patch_ctx(monkeypatch, pool, batch)
+        dec_out.append(op.forward(rows[:, t].contiguous()))
+        per_step.append((pool.conv_states.clone(), pool.recurrent_states.clone()))
+    dec_out = torch.stack(dec_out, 1)  # [bs, span, HIDDEN]
+
+    # verify + commit
+    pool = prefilled_pool()
+    pool.attach_verify_scratch(max_bs=4, rows_per_req=span)
+    assert isinstance(pool.verify_scratch, KDAVerifyScratch)
+    fla = _fla(torch.arange(bs + 1, dtype=torch.int32, device="cuda") * span, slot_t)
+    fla.verify_scratch = pool.verify_scratch
+    batch = SimpleNamespace(is_decode=False, phase="verify", fla_metadata=fla)
+    _patch_ctx(monkeypatch, pool, batch)
+    out = op.forward(rows.reshape(-1, HIDDEN)).view(bs, span, HIDDEN)
+    for i in range(bs):
+        for t in range(span):
+            _assert_close(out[i, t], dec_out[i, t], f"req{i} row{t} out")
+
+    pool.commit_verify(slots, counts)
+    for i, (slot, c) in enumerate(zip(slots, counts)):
+        conv_ref, rec_ref = per_step[c - 1]
+        assert torch.equal(pool.conv_states[0, slot], conv_ref[0, slot]), f"req{i} conv after {c}"
+        _assert_close(pool.recurrent_states[0, slot], rec_ref[0, slot], f"req{i} state after {c}", atol=1e-3)
