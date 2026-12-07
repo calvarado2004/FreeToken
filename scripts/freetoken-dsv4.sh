@@ -29,6 +29,8 @@ MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-1}"
 MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-1024}"
 EXPERT_LOAD="${EXPERT_LOAD:-serial}"
 MOE_HYBRID_FETCH_FRACTION="${MOE_HYBRID_FETCH_FRACTION:-}"
+# MoE strategy (offload|hybrid|cpu|gpu); empty lets the engine pick from the benchbw profile.
+MOE_STRATEGY="${MOE_STRATEGY:-}"
 # Experimental cache-geometry pins.  Leave both unset for the proven auto-sized
 # production geometry.  During a cache sweep, set both so changing MoE residency
 # does not silently change KV capacity and confound the decode comparison.
@@ -163,6 +165,8 @@ cmd_start() {
     local hybrid_fraction=()
     [ -n "$MOE_HYBRID_FETCH_FRACTION" ] \
         && hybrid_fraction=(--moe-hybrid-fetch-fraction "$MOE_HYBRID_FETCH_FRACTION")
+    local moe_strategy=()
+    [ -n "$MOE_STRATEGY" ] && moe_strategy=(--moe-strategy "$MOE_STRATEGY")
     local cache_geometry=()
     [ -n "$MOE_CACHE_SIZE" ] && cache_geometry+=(--moe-cache-size "$MOE_CACHE_SIZE")
     [ -n "$NUM_PAGES" ] && cache_geometry+=(--num-pages "$NUM_PAGES")
@@ -172,7 +176,7 @@ cmd_start() {
     [ -n "$DEFAULT_TOP_P" ] && sampling+=(--default-top-p "$DEFAULT_TOP_P")
     [ -n "$DEFAULT_TOP_K" ] && sampling+=(--default-top-k "$DEFAULT_TOP_K")
 
-    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (TP=$TP_SIZE, memory-ratio $MEMORY_RATIO${spec:+, dSpark drafter}${MOE_CACHE_SIZE:+, MoE slots $MOE_CACHE_SIZE}${NUM_PAGES:+, KV pages $NUM_PAGES}${MOE_HYBRID_FETCH_FRACTION:+, hybrid fetch $MOE_HYBRID_FETCH_FRACTION})"
+    echo "starting $MODEL_LABEL with HTTPS on $HOST:$PORT (TP=$TP_SIZE, memory-ratio $MEMORY_RATIO${spec:+, dSpark drafter}${MOE_STRATEGY:+, MoE $MOE_STRATEGY}${MOE_CACHE_SIZE:+, MoE slots $MOE_CACHE_SIZE}${NUM_PAGES:+, KV pages $NUM_PAGES}${MOE_HYBRID_FETCH_FRACTION:+, hybrid fetch $MOE_HYBRID_FETCH_FRACTION})"
     : > "$LOG"
     cd "$FT_DIR" || die "cannot cd to $FT_DIR"
     local serve_cmd=(
@@ -188,6 +192,7 @@ cmd_start() {
         --expert-load "$EXPERT_LOAD"
         "${cache_geometry[@]}"
         "${sampling[@]}"
+        "${moe_strategy[@]}"
         "${hybrid_fraction[@]}"
         "${spec[@]}"
         "${fallback[@]}"

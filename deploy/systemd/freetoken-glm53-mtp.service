@@ -51,6 +51,15 @@ Environment="MAX_RUNNING_REQUESTS=1"
 Environment="MAX_PREFILL_LENGTH=2048"
 Environment="EXPERT_LOAD=serial"
 Environment="KV_RESERVE_TOKENS=131072"
+# Hybrid MoE: the GPU fetches part of each step's missing experts over PCIe while the CPU
+# computes the rest from the host banks. GLM's own `ft bench bw --dtype nvfp4` measures CPU and
+# PCIe both ~12.3 GB/s on this box, below the 2x ratio the auto-pick wants, but overlapped they
+# move ~24 GB/s against 12.3 for offload alone -- and offload sends MTP verifies through whole-
+# layer prefill streaming. The profile has its own path so another card's bench cannot replace
+# it (Qwen4's bench overwrote the shared per-GPU files on 2026-12-06). Re-measure with:
+#   ft bench bw --dtype nvfp4 --gpu 0 -o /home/carlos/.cache/freetoken/benchbw-glm53-nvfp4.json
+Environment="MOE_STRATEGY=hybrid"
+Environment="FREETOKEN_BENCHBW_PATH=/home/carlos/.cache/freetoken/benchbw-glm53-nvfp4.json"
 Environment="SPECULATIVE_MTP=1"
 Environment="SPECULATIVE_MTP_STEPS=4"
 Environment="FREETOKEN_LOG_TO_STDOUT=1"
