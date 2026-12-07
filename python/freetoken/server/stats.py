@@ -41,6 +41,7 @@ class StatsTracker:
         self.spec_blocks_total = 0
         self.spec_draft_tokens_total = 0
         self.spec_accepted_tokens_total = 0
+        self.spec_accepted_per_position_total: list[int] = []
 
     @property
     def active(self) -> int:
@@ -82,6 +83,7 @@ class StatsTracker:
             self.spec_blocks_total = reply.spec_blocks_total
             self.spec_draft_tokens_total = reply.spec_draft_tokens_total
             self.spec_accepted_tokens_total = reply.spec_accepted_tokens_total
+            self.spec_accepted_per_position_total = list(reply.spec_accepted_per_position_total or [])
         if getattr(reply, "finished", False):
             uid = getattr(reply, "uid", None)
             if uid in self._inflight:
@@ -148,6 +150,8 @@ def _spec_doc(tr: "StatsTracker") -> dict | None:
         "accepted_tokens": accepted,
         "acceptance_rate": round(accepted / drafted, 4) if drafted else 0.0,
         "mean_acceptance_length": round(1 + accepted / blocks, 3),
+        # blocks whose draft i was accepted; / blocks gives the acceptance at each position
+        "accepted_per_position": list(tr.spec_accepted_per_position_total),
     }
 
 

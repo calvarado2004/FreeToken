@@ -62,6 +62,7 @@ def _setup():
         toolcall_anchor_id=None,
         spec=None,
         spec_totals=[0, 0, 0],
+        spec_accepted_per_position=[],
         config=SimpleNamespace(page_size=1),
         status_reporter=SimpleNamespace(report_batch=lambda *_, **__: None),
         send_result=sent.extend,

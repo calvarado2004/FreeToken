@@ -50,6 +50,8 @@ class UserReply(BaseFrontendMsg):
     spec_blocks_total: int = 0
     spec_draft_tokens_total: int = 0
     spec_accepted_tokens_total: int = 0
+    # per draft position i: blocks whose draft i was accepted (a block keeps drafts 0..a-1)
+    spec_accepted_per_position_total: list[int] | None = None
     # Scheduler-measured per-request timings (queue/prompt/predicted spans, cache/prompt/
     # predicted counts, draft counters), passthrough of DetokenizeMsg.timings: present on
     # the terminal reply of a served request, and on every reply when the request asked

@@ -54,6 +54,8 @@ class DetokenizeMsg(BaseTokenizerMsg):
     spec_blocks_total: int = 0
     spec_draft_tokens_total: int = 0
     spec_accepted_tokens_total: int = 0
+    # per draft position i: blocks whose draft i was accepted (a block keeps drafts 0..a-1)
+    spec_accepted_per_position_total: list[int] | None = None
     # Scheduler-measured per-request timings (ReqStats.finish): on the terminal reply,
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.

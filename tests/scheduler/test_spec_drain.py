@@ -43,7 +43,7 @@ def _setup():
         cache_manager=cm, table_manager=tm, decode_manager=dm, prefill_manager=pm, spec=None, engine=engine,
         config=SimpleNamespace(decode_rows_per_req=K + 1), device=torch.device("cpu"),
         token_pool=torch.zeros(4, 64, dtype=torch.int32), eos_token_ids=set(), toolcall_anchor_id=None,
-        _match_stop_str=lambda _req: None, spec_totals=[0, 0, 0],
+        _match_stop_str=lambda _req: None, spec_totals=[0, 0, 0], spec_accepted_per_position=[],
     )
 
     def free(req):
@@ -142,6 +142,8 @@ def test_drain_counts_drafts_and_attaches_timings():
     assert reqs[1].stats.draft_n == K and reqs[1].stats.draft_n_accepted == 2
     # the scheduler's running totals for /v1/stats: 2 blocks, 2K drafts, 3 + 2 accepted
     assert stub.spec_totals == [2, 2 * K, 5]
+    # both blocks kept drafts 0 and 1; only the first kept draft 2
+    assert stub.spec_accepted_per_position == [2, 2, 1]
     # only the terminal reply carries timings
     assert reply[0].timings is None
     t = reply[1].timings

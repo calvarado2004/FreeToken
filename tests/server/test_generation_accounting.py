@@ -311,9 +311,11 @@ def test_stats_spec_reports_the_scheduler_totals_from_the_latest_reply():
     tracker.observe(UserReply(uid=1, incremental_output="a", finished=False, spec_blocks_total=2,
                               spec_draft_tokens_total=6, spec_accepted_tokens_total=3))
     tracker.observe(UserReply(uid=1, incremental_output="b", finished=False, spec_blocks_total=10,
-                              spec_draft_tokens_total=30, spec_accepted_tokens_total=24))
+                              spec_draft_tokens_total=30, spec_accepted_tokens_total=24,
+                              spec_accepted_per_position_total=[10, 8, 6]))
     # a reply that carries no spec totals (a prompt reply) leaves them alone
     tracker.observe(UserReply(uid=2, incremental_output="", finished=False, prompt_tokens_delta=5))
     spec = build_stats(_stats_state(tracker), 0, 0)["spec"]
     assert spec == {"blocks": 10, "draft_tokens": 30, "accepted_tokens": 24,
-                    "acceptance_rate": 0.8, "mean_acceptance_length": 3.4}
+                    "acceptance_rate": 0.8, "mean_acceptance_length": 3.4,
+                    "accepted_per_position": [10, 8, 6]}
