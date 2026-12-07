@@ -87,7 +87,8 @@ class DFlashProposer(Proposer):
 
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
-        # one forward drafts [bonus, mask x k], and the draft is trained on blocks of block_size
+        # one forward drafts the trained block [bonus, mask x (block_size-1)]; a smaller k verifies only the
+        # block's first k drafts (the block attention is non-causal, so the kept drafts are unchanged)
         k = cls._draft_config(config).block_size - 1
         return k, k
 
@@ -134,11 +135,12 @@ class DFlashProposer(Proposer):
     @classmethod
     def budget(cls, config) -> tuple[int, int]:
         c = cls._draft_config(config)
-        block, rows, item = config.speculative_num_steps + 1, config.max_running_req + 1, config.dtype.itemsize
+        verify, rows, item = config.speculative_num_steps + 1, config.max_running_req + 1, config.dtype.itemsize
+        block = c.block_size
         ring_len = DFlashWindow.length(c.window, block)
         kv = 2 * c.num_layers * rows * ring_len * c.num_kv_heads * c.head_dim * item
         scratch = sum(t.nbytes for t in ring_attention_workspace(rows, block, c.num_heads, c.num_kv_heads, c.head_dim, ring_len, torch.device("meta")))
-        aux = config.max_running_req * block * len(c.target_layer_ids) * c.hidden_size * item
+        aux = config.max_running_req * verify * len(c.target_layer_ids) * c.hidden_size * item
         # the rope table is sized by the page table at attach; max_seq_len bounds its width
         rope = config.max_seq_len * c.head_dim * 4
         return kv + scratch + aux + rope, 0
@@ -149,7 +151,7 @@ class DFlashProposer(Proposer):
         if config.cache_type != "hybrid_radix":
             return ()
         c = cls._draft_config(config)
-        return DFlashWindow.slot_specs(DFlashWindow.length(c.window, config.speculative_num_steps + 1), c.hidden_size)
+        return DFlashWindow.slot_specs(DFlashWindow.length(c.window, c.block_size), c.hidden_size)
 
     def __init__(self, config, target_model) -> None:
         from freetoken.models.register import _load_attr
@@ -161,7 +163,8 @@ class DFlashProposer(Proposer):
         path = config.speculative_draft_model_path
         self.draft_config = c = self._draft_config(config)
         self.draft = _load_attr(module, name).load(c, target_model, path, self.device, self.dtype)
-        self.taps, self.hidden, self.block = c.target_layer_ids, c.hidden_size, self.k + 1
+        # block: the draft's trained block, which every draft forward runs; verify_rows: each request's verify rows
+        self.taps, self.hidden, self.block, self.verify_rows = c.target_layer_ids, c.hidden_size, c.block_size, self.k + 1
         self.ring_len = DFlashWindow.length(c.window, self.block)
         self._seen: Dict[int, int] = {}  # table row -> uid of the request whose chunks its ring holds
         self._prefill_sink: DFlashPrefillSink | None = None
@@ -179,7 +182,7 @@ class DFlashProposer(Proposer):
             tap = " averaged over the residual streams"
         logger.info_rank0(
             f"speculative decoding: DFlash 2 draft {path} resident ({size:.0f} MiB, {c.num_layers} layers, "
-            f"{'causal' if c.causal else 'non-causal'} block attention, window {c.window}, block {self.block}, "
+            f"{'causal' if c.causal else 'non-causal'} block attention, window {c.window}, block {self.block}, verifies {self.k} drafts, "
             f"top-{c.selector_top_k} selector, features of target layers {list(self.taps)}{tap})"
         )
 
@@ -190,7 +193,7 @@ class DFlashProposer(Proposer):
         mr = self.config.max_running_req
         self.dflash_ring = self.draft.make_dflash_ring(mr + 1, self.block, self.ring_len, ctx.page_table.shape[1], ctx.device)
         self.window = DFlashWindow(ctx.slot_states, self.ring_len, self.hidden) if DFlashWindow.NAME in ctx.slot_states else None
-        self.aux_buf = torch.zeros(mr * self.block, len(self.taps) * self.hidden, dtype=self.dtype, device=ctx.device)
+        self.aux_buf = torch.zeros(mr * self.verify_rows, len(self.taps) * self.hidden, dtype=self.dtype, device=ctx.device)
 
     def detach(self, *, keep_kv: bool) -> None:
         # the ring is keyed by table row and position, not by KV slot, and a rebuild finds no request running
@@ -207,7 +210,7 @@ class DFlashProposer(Proposer):
     def _draft(self, pending, starts, rows, temperature, greedy) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden = self.draft.forward_block(pending, starts, rows, self.dflash_ring)
         # row 0 of each block is the pending token; rows 1..k predict the drafts
-        pred = hidden.view(pending.shape[0], self.block, -1)[:, 1:]
+        pred = hidden.view(pending.shape[0], self.block, -1)[:, 1 : 1 + self.k]
         candidate_ids, unary_logits = self.draft.compute_candidates(pred)
         uniforms = torch.rand(pred.shape[:2], device=pred.device)
         tokens, q = self.draft.candidate_selector.sample_path(candidate_ids, unary_logits, pred, pending, temperature, greedy, uniforms)
@@ -238,7 +241,7 @@ class DFlashProposer(Proposer):
             torch.zeros(max_bs, k, top_k, dtype=torch.int64, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
         )
-        n = max_bs * self.block
+        n = max_bs * self.verify_rows
         self._inject_in = (
             torch.zeros(n, dtype=torch.int32, device=dev),                      # positions
             torch.full((n,), dummy, dtype=torch.int64, device=dev),             # ring rows
@@ -250,7 +253,7 @@ class DFlashProposer(Proposer):
                 out[:bs].copy_(got)
 
         def inject(bs: int) -> None:
-            n = bs * self.block
+            n = bs * self.verify_rows
             self._inject(self.aux_buf[:n], *(t[:n] for t in self._inject_in))
 
         for bs in sorted(bs_list, reverse=True):
@@ -312,7 +315,7 @@ class DFlashProposer(Proposer):
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Every verify row's context into the ring and the window; the rows past the accepted ones are overwritten by the next block before anything reads them."""
-        padded, block = batch.padded_size, self.block
+        padded, block = batch.padded_size, self.verify_rows
         n = padded * block
         rows = batch.active_table_idx.repeat_interleave(block)
         slots = None
