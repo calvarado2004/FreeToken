@@ -61,6 +61,7 @@ def _setup():
         eos_token_ids=set(),
         toolcall_anchor_id=None,
         spec=None,
+        spec_totals=[0, 0, 0],
         config=SimpleNamespace(page_size=1),
         status_reporter=SimpleNamespace(report_batch=lambda *_, **__: None),
         send_result=sent.extend,
