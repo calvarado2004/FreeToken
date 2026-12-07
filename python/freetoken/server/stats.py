@@ -37,6 +37,10 @@ class StatsTracker:
         self.swa_used_tokens = 0
         self.swa_total_tokens = 0
         self.vram_bytes = 0
+        # speculative decoding totals (the scheduler's running sums, last-known like kv)
+        self.spec_blocks_total = 0
+        self.spec_draft_tokens_total = 0
+        self.spec_accepted_tokens_total = 0
 
     @property
     def active(self) -> int:
@@ -74,6 +78,10 @@ class StatsTracker:
             self.swa_total_tokens = reply.swa_total_tokens
         if getattr(reply, "gpu_mem_bytes", 0) > 0:
             self.vram_bytes = reply.gpu_mem_bytes
+        if getattr(reply, "spec_blocks_total", 0) > 0:  # totals: the latest reply carries them all
+            self.spec_blocks_total = reply.spec_blocks_total
+            self.spec_draft_tokens_total = reply.spec_draft_tokens_total
+            self.spec_accepted_tokens_total = reply.spec_accepted_tokens_total
         if getattr(reply, "finished", False):
             uid = getattr(reply, "uid", None)
             if uid in self._inflight:
@@ -126,6 +134,23 @@ def _swa_page_size(config: Any) -> int:
     return spec.page_size if spec is not None else 1
 
 
+def _spec_doc(tr: "StatsTracker") -> dict | None:
+    """Speculative-decoding totals since the engine started, or None before any verify block
+    ran (no drafter, or none used yet). mean_acceptance_length counts the target's own token,
+    so plain decode would read 1.0 and a block of k accepted drafts reads k + 1."""
+    blocks = tr.spec_blocks_total
+    if blocks <= 0:
+        return None
+    drafted, accepted = tr.spec_draft_tokens_total, tr.spec_accepted_tokens_total
+    return {
+        "blocks": blocks,
+        "draft_tokens": drafted,
+        "accepted_tokens": accepted,
+        "acceptance_rate": round(accepted / drafted, 4) if drafted else 0.0,
+        "mean_acceptance_length": round(1 + accepted / blocks, 3),
+    }
+
+
 def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     """Full /v1/stats doc. throughput is 0 when idle; kv/mamba/swa are null
     when their total is 0 (owned-KV / non-hybrid / non-SWA). kv and swa share one shape:
@@ -165,6 +190,7 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
             "decode_tps": round(tr.decode_tps(), 1),
             "prefill_tps": round(tr.prefill_tps(), 1),
         },
+        "spec": _spec_doc(tr),
         "requests": {
             "active": tr.active,
             "completed": tr.completed,

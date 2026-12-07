@@ -289,3 +289,31 @@ def test_gen_done_and_result_carry_the_scheduler_timings():
         [_ack(prompt=5, completion=1, out="a"), _ack(completion=2, out="bc", finished=True, timings=raw)]
     )))
     assert result.timings is raw
+
+
+def _stats_state(tracker):
+    config = SimpleNamespace(served_model_name="unit-model", max_seq_len=262144,
+                             page_size=1, served_modalities=(), model_config=SimpleNamespace())
+    return SimpleNamespace(stats=tracker, config=config, cache_pools=None)
+
+
+def test_stats_spec_is_null_without_a_drafter():
+    from freetoken.server.stats import StatsTracker, build_stats
+
+    assert build_stats(_stats_state(StatsTracker()), 0, 0)["spec"] is None
+
+
+def test_stats_spec_reports_the_scheduler_totals_from_the_latest_reply():
+    from freetoken.server.stats import StatsTracker, build_stats
+
+    tracker = StatsTracker()
+    # two replies: totals are running sums, so the later one replaces the earlier
+    tracker.observe(UserReply(uid=1, incremental_output="a", finished=False, spec_blocks_total=2,
+                              spec_draft_tokens_total=6, spec_accepted_tokens_total=3))
+    tracker.observe(UserReply(uid=1, incremental_output="b", finished=False, spec_blocks_total=10,
+                              spec_draft_tokens_total=30, spec_accepted_tokens_total=24))
+    # a reply that carries no spec totals (a prompt reply) leaves them alone
+    tracker.observe(UserReply(uid=2, incremental_output="", finished=False, prompt_tokens_delta=5))
+    spec = build_stats(_stats_state(tracker), 0, 0)["spec"]
+    assert spec == {"blocks": 10, "draft_tokens": 30, "accepted_tokens": 24,
+                    "acceptance_rate": 0.8, "mean_acceptance_length": 3.4}

@@ -114,6 +114,9 @@ class Scheduler(SchedulerIOMixin):
 
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()
+        # speculative decoding totals stamped on every reply for /v1/stats: verify blocks run
+        # (one per request per verify step), draft tokens proposed, drafts accepted and committed
+        self.spec_totals = [0, 0, 0]
         # Abort acknowledgements are a terminal accounting barrier. Queue them while processing
         # inbound control messages, then flush only AFTER _process_last_data publishes any
         # sampled replies from the prior overlapped forward.
@@ -453,6 +456,7 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+                m.spec_blocks_total, m.spec_draft_tokens_total, m.spec_accepted_tokens_total = self.spec_totals
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -485,6 +489,9 @@ class Scheduler(SchedulerIOMixin):
             req.stats.stamp_token(now)
             req.stats.draft_n += k
             req.stats.draft_n_accepted += min(n, emitted)
+            self.spec_totals[0] += 1
+            self.spec_totals[1] += k
+            self.spec_totals[2] += min(n, emitted)
             reply.append(msg)
             # a timings_per_token request gets the snapshot on every reply, growing
             if msg.finished or req.sampling_params.timings_per_token:

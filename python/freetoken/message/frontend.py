@@ -45,6 +45,11 @@ class UserReply(BaseFrontendMsg):
     swa_total_tokens: int = 0
     # Bytes the engine process holds on the GPU (torch reserved pool). 0 when not reported.
     gpu_mem_bytes: int = 0
+    # Speculative decoding totals since the engine started (0 without a drafter): verify blocks
+    # run per request, draft tokens they proposed, and drafts accepted and committed.
+    spec_blocks_total: int = 0
+    spec_draft_tokens_total: int = 0
+    spec_accepted_tokens_total: int = 0
     # Scheduler-measured per-request timings (queue/prompt/predicted spans, cache/prompt/
     # predicted counts, draft counters), passthrough of DetokenizeMsg.timings: present on
     # the terminal reply of a served request, and on every reply when the request asked

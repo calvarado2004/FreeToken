@@ -49,6 +49,11 @@ class DetokenizeMsg(BaseTokenizerMsg):
     swa_total_tokens: int = 0
     # Bytes this engine process holds on the GPU (torch reserved pool). 0 on CPU.
     gpu_mem_bytes: int = 0
+    # Speculative decoding totals since the engine started (0 without a drafter): verify blocks
+    # run per request, draft tokens they proposed, and drafts accepted and committed.
+    spec_blocks_total: int = 0
+    spec_draft_tokens_total: int = 0
+    spec_accepted_tokens_total: int = 0
     # Scheduler-measured per-request timings (ReqStats.finish): on the terminal reply,
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.

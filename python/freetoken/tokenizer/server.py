@@ -244,6 +244,9 @@ def tokenize_worker(
                         swa_used_tokens=msg.swa_used_tokens,
                         swa_total_tokens=msg.swa_total_tokens,
                         gpu_mem_bytes=msg.gpu_mem_bytes,
+                        spec_blocks_total=msg.spec_blocks_total,
+                        spec_draft_tokens_total=msg.spec_draft_tokens_total,
+                        spec_accepted_tokens_total=msg.spec_accepted_tokens_total,
                         timings=msg.timings,
                     )
                     for msg, reply in zip(detokenize_msg, replies, strict=True)
