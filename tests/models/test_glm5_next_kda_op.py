@@ -313,4 +313,10 @@ def test_verify_then_commit_matches_decode(monkeypatch, counts):
     for i, (slot, c) in enumerate(zip(slots, counts)):
         conv_ref, rec_ref = per_step[c - 1]
         assert torch.equal(pool.conv_states[0, slot], conv_ref[0, slot]), f"req{i} conv after {c}"
-        _assert_close(pool.recurrent_states[0, slot], rec_ref[0, slot], f"req{i} state after {c}", atol=1e-3)
+        # decode convolves with sgl_kernel and verify with triton: bf16 rounding of k / v differs by an ulp
+        _assert_close(pool.recurrent_states[0, slot], rec_ref[0, slot], f"req{i} state after {c}", atol=2e-2)
+        # ... and the tolerance still tells a row apart: the state one step either side is far off
+        live = pool.recurrent_states[0, slot].float()
+        for other in {c - 2, c} & set(range(span)):
+            off = (live - per_step[other][1][0, slot].float()).abs().max() / per_step[other][1][0, slot].float().abs().max()
+            assert off > 5e-2, f"req{i}: state after {c} is within {off:.4f} of the state after {other + 1}"
