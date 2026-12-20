@@ -118,6 +118,11 @@ class NanoProposer(Proposer):
     def feature_sink(self, batch):
         return self
 
+    def detach(self, *, keep_kv):
+        # A rebuilt expert pool has new device addresses.
+        self.target.reset_verify_graphs()
+        super().detach(keep_kv=keep_kv)
+
     def final_hidden(self, x):
         self.hidden = x
 

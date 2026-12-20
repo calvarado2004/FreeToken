@@ -80,6 +80,7 @@ def _run(rank, path):
     spec = engine.spec
     traces = {}
     if os.getenv("NEMOCHONK_TRACE_ROWS"):
+        engine.model.graph_verify = False
         write = engine.model.write
 
         def trace(streams, update, prefix, role):
@@ -152,6 +153,8 @@ def _run(rank, path):
         return result
 
     def compare_ops():
+        graphs = engine.model.graph_verify
+        engine.model.graph_verify = False
         prompt = "List the integers from 1 through 200 separated by commas."
         ref = None
         for uid, fast in enumerate((False, True, True, False), 50):
@@ -166,6 +169,52 @@ def _run(rank, path):
                 torch.testing.assert_close(logits, ref[0], rtol=0, atol=0)
                 assert tokens == ref[1]
         engine.model.reuse_ops = spec.proposer.draft.reuse_ops = True
+        engine.model.graph_verify = graphs
+
+    def compare_verify():
+        from unittest.mock import patch
+
+        model = engine.model
+        prompt = "List the integers from 1 through 200 separated by commas."
+        assert model.graph_verify and len(model._graphs) == len(model._sections)
+        packed = model.pack_gdp
+        modes = [(False, False)]
+        if packed:
+            modes.append((True, False))
+        modes.append((packed, True))
+        # Collect all four target rows at each step separately from timings.
+        # The generated sequence crosses different MTP rejection boundaries.
+        ref = None
+        forward = engine.forward_logits
+        for i, (model.pack_gdp, model.graph_verify) in enumerate(modes):
+            rows = []
+
+            def record(batch):
+                logits = forward(batch)
+                rows.append(logits.cpu())
+                return logits
+
+            with patch.object(engine, "forward_logits", record):
+                tokens = generate(prompt, 60 + i, True, 32)
+            if ref is None:
+                ref = rows, tokens
+            else:
+                assert tokens == ref[1]
+                torch.testing.assert_close(rows, ref[0], rtol=0, atol=0)
+            if rank == 0:
+                print(f"NANO_VERIFY exact pack={model.pack_gdp} graphs={model.graph_verify} "
+                      f"forwards={len(rows)} sections={len(model._graphs)}", flush=True)
+        del rows, ref
+        reference = None
+        for uid, (model.pack_gdp, model.graph_verify) in enumerate(modes + modes[::-1], 70):
+            if rank == 0:
+                print(f"NANO_VERIFY uid={uid} pack={model.pack_gdp} graphs={model.graph_verify}", flush=True)
+            result = generate(prompt, uid, True, 128)
+            if reference is None:
+                reference = result
+            assert result == reference
+        model.pack_gdp = packed
+        model.graph_verify = True
 
     def exercise_high_slots():
         from freetoken.kernel import mxfp4_splitk_gemv_triton
@@ -369,6 +418,8 @@ def _run(rank, path):
             assert base == mtp
         if os.getenv("NEMOCHONK_OPS_AB"):
             compare_ops()
+        if os.getenv("NEMOCHONK_VERIFY_AB"):
+            compare_verify()
         if long:
             exercise_long()
     finally:

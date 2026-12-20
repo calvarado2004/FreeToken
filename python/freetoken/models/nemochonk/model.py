@@ -13,6 +13,9 @@ from freetoken.layers.moe import OffloadMoELayer
 from freetoken.models.blocks import BaseLLMModel
 
 from .config import NanoConfig
+from .verify import VerifySection, sections
+
+_GDP_INPUTS = ("wq", "wk", "wv", "wo_gate", "w_beta", "w_decay")
 
 
 def route(logits, bias, count, scale):
@@ -103,6 +106,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
         self.config = config
         self.reuse_ops = os.getenv("FREETOKEN_NANO_REFERENCE_OPS") != "1"
         self._constants = {}
+        self.pack_gdp = os.getenv("FREETOKEN_NANO_PACK_GDP", "1") == "1"
+        self.graph_verify = os.getenv("FREETOKEN_NANO_VERIFY_GRAPHS", "1") == "1"
+        self._sections = sections(config.blocks)
+        self._packs = {}
+        self.reset_verify_graphs()
         self.tp = get_parallel().tp
         self.experts = []
         self._history = {}
@@ -184,6 +192,8 @@ class NemoChonkForCausalLM(BaseLLMModel):
         return getattr(self, name.replace(".", "_"))
 
     def load_state_dict(self, state_dict, **kwargs):
+        self.reset_verify_graphs()
+        self._packs.clear()
         super().load_state_dict(state_dict, **kwargs)
         # These coefficients depend only on immutable weights. Rebuild them
         # on every load and keep the original checkpoint attributes intact.
@@ -197,6 +207,25 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._constants[name] = 1 - self.config.max_forget * (-w.float()).sigmoid()
             elif name.endswith("_decay_A_log"):
                 self._constants[name] = -w.float().exp()
+        if self.pack_gdp:
+            for block in self.config.blocks:
+                if block.sparse:
+                    continue
+                prefix = f"layers.{block.mixer}.attention."
+                names = [(prefix + n + ".weight").replace(".", "_") for n in _GDP_INPUTS]
+                weights = [getattr(self, name) for name in names]
+                widths = tuple(len(w) for w in weights)
+                # Local TP shards only. Keep checkpoint names as views, without
+                # retaining a second copy of all 32 projection banks in VRAM.
+                packed = torch.cat(weights)
+                for name, view in zip(names, packed.split(widths)):
+                    setattr(self, name, view)
+                self._packs[prefix] = packed, widths
+
+    def reset_verify_graphs(self):
+        self._graphs = {}
+        self._graph_pool = None
+        self._warm = False
 
     def reduce_rows(self, x):
         # The ring's chunk boundaries can change which rank is summed first
@@ -250,8 +279,15 @@ class NemoChonkForCausalLM(BaseLLMModel):
         # The six projections consume the same input. Retain the exact 32-row
         # GEMM geometry while doing the pad and copy only once per mixer.
         padded = F.pad(x, (0, 0, 0, 32 - len(x))) if self.reuse_ops and len(x) < 32 else x
+        parts = None
+        if self.pack_gdp and self.reuse_ops and len(x) <= 4:
+            bank, widths = self._packs[p]
+            values = F.linear(padded, bank)[:len(x)]
+            parts = dict(zip(_GDP_INPUTS, values.split(widths, dim=-1)))
 
         def project(name):
+            if parts is not None:
+                return parts[name]
             return self.linear(padded, p + name)[:len(x)]
 
         def conv(name):
@@ -431,7 +467,30 @@ class NemoChonkForCausalLM(BaseLLMModel):
                                 states[count - 1:count])
         self._offset = start + count
 
+    def _section(self, blocks, streams, attention, verify):
+        for block in blocks:
+            p = f"layers.{block.mixer}."
+            if block.bank is not None:
+                shortcut = self.read(streams, p, "shortcut_moe")
+            if block.sparse:
+                y = attention
+            else:
+                x = self.read(streams, p, "attention")
+                y = self.gdp(x, p + "attention.", verify)
+            streams = self.write(streams, y, p, "attention")
+            if block.dense is not None:
+                p = f"layers.{block.dense}."
+                y = self.reduce_rows(self.dense_partial(self.read(streams, p, "ffn"), p + "ffn.ffn."))
+            elif block.bank is not None:
+                y = self.moe(self.read(streams, p, "ffn"), shortcut, p, block.bank)
+            else:
+                continue
+            streams = self.write(streams, y, p, "ffn")
+        return streams
+
     def forward(self):
+        from freetoken.moe import split_check
+
         ctx = get_global_ctx()
         batch = ctx.batch
         verify = batch.phase == "verify"
@@ -446,26 +505,27 @@ class NemoChonkForCausalLM(BaseLLMModel):
             raise RuntimeError("Nano state does not match the request prefix")
         ids = batch.input_ids
         streams = self.embeddings(ids).unsqueeze(1).expand(-1, 3, -1)
+        eligible = (verify and len(ids) == 4 and self.graph_verify and self.reuse_ops
+                    and self.tp.size == 4 and not split_check.ENABLED and start > 0)
         slot = 0
-        for block in self.config.blocks:
-            p = f"layers.{block.mixer}."
-            x = self.read(streams, p, "attention")
-            if block.bank is not None:
-                shortcut = self.read(streams, p, "shortcut_moe")
-            if block.sparse:
-                y = self.sparse(x, p + "attention.", slot, start, ctx)
+        for i, blocks in enumerate(self._sections):
+            attention = None
+            if blocks[0].sparse:
+                p = f"layers.{blocks[0].mixer}."
+                x = self.read(streams, p, "attention")
+                attention = self.sparse(x, p + "attention.", slot, start, ctx)
                 slot += 1
+            if eligible and self._warm:
+                if i not in self._graphs:
+                    graph = VerifySection(self, blocks, streams, attention, self._graph_pool)
+                    self._graphs[i] = graph
+                    if self._graph_pool is None:
+                        self._graph_pool = graph.graph.pool()
+                streams = self._graphs[i].replay(streams, attention, self._history)
             else:
-                y = self.gdp(x, p + "attention.", verify)
-            streams = self.write(streams, y, p, "attention")
-            if block.dense is not None:
-                p = f"layers.{block.dense}."
-                y = self.reduce_rows(self.dense_partial(self.read(streams, p, "ffn"), p + "ffn.ffn."))
-            elif block.bank is not None:
-                y = self.moe(self.read(streams, p, "ffn"), shortcut, p, block.bank)
-            else:
-                continue
-            streams = self.write(streams, y, p, "ffn")
+                streams = self._section(blocks, streams, attention, verify)
+        if eligible:
+            self._warm = True
         self._offset = start + len(ids)
         hidden = self.read(streams if batch.features is not None else streams[-1:], "", "final")
         if batch.features is not None:
