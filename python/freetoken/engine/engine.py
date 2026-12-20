@@ -1416,7 +1416,7 @@ class Engine:
                     f"got {explicit_fraction!r}"
                 )
             cache.hybrid_max_fetch = cache.num_experts if explicit_fraction else 0
-            cache.hybrid_fetch_fraction = [explicit_fraction] * cache.num_layers
+            cache.hybrid_fetch_fraction = explicit_fraction
             logger.info_rank0(
                 "--moe-hybrid-fetch-fraction: fetching %.1f%% of each decode "
                 "step's expert misses over PCIe",

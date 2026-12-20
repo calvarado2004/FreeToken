@@ -112,7 +112,11 @@ def _tp_core_share(cores: list[int]) -> list[int]:
     from freetoken.distributed import try_get_parallel, try_get_tp_info
 
     state = try_get_parallel()
-    if state is not None and state.expert_shard is not None:
+    if state is None:
+        # ft bench bw --tp-size describes the weight shape. It runs one worker
+        # pool in the supplied cpuset, without any other TP ranks to share it.
+        return cores
+    if state.expert_shard is not None:
         return cores  # SplitExperts partitions the upstream pools itself.
 
     info = try_get_tp_info()
