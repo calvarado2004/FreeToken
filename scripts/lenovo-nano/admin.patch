@@ -16,9 +16,38 @@
 +        service=FREETOKEN_NANO_SERVICE,
 @@ -718,0 +731 @@
 +    "mistral-5-nano.gif": "image/gif",
-@@ -3326,0 +3340 @@
+@@ -1173,2 +1186,7 @@
+-    if speculative and window is None:
+-        window = freetoken_spec_window(None, (0.0, speculative))
++    # Rates still decay to zero when idle. Keep a meaningful, labelled
++    # acceptance ratio when the current interval has no verification steps.
++    ratios = window
++    if speculative and (not window or not window["blocks"]):
++        ratios = freetoken_spec_window(None, (0.0, speculative))
++        if window is None:
++            window = ratios
+@@ -1180,0 +1199 @@
++        "spec_since_start": bool(ratios and ratios["blocks"] and ratios["window_seconds"] is None),
+@@ -1189 +1208 @@
+-            "tokens_per_step": window["mean_acceptance_length"] if window else None,
++            "tokens_per_step": ratios["mean_acceptance_length"] if ratios else None,
+@@ -1192,3 +1211,3 @@
+-            "acceptance_rate": window["acceptance_rate"] if window else None,
+-            "mean_acceptance_length": window["mean_acceptance_length"] if window else None,
+-            "per_position": window["per_position"] if window else [],
++            "acceptance_rate": ratios["acceptance_rate"] if ratios else None,
++            "mean_acceptance_length": ratios["mean_acceptance_length"] if ratios else None,
++            "per_position": ratios["per_position"] if ratios else [],
+@@ -1229,0 +1249 @@
++        self._instance = None
+@@ -1245,0 +1266,4 @@
++        instance = (stats.get("instance_id"), (stats.get("model") or {}).get("id"))
++        if instance != self._instance:
++            self._spec = []
++            self._instance = instance
+@@ -3326,0 +3351 @@
 +    "nemochonk": {"temperature": 1.0, "top_p": 1.0},
-@@ -3995,0 +4010,16 @@
+@@ -3995,0 +4021,16 @@
 +    #profile-cards .card-inner {
 +      display: flex;
 +      flex-direction: column;
@@ -26,28 +55,77 @@
 +    }
 +
 +    #profile-cards .card-top { flex: 1; }
-+    .nano-mascot {
++    .profile-icon {
 +      display: block;
 +      width: 116px;
 +      height: 116px;
 +      margin: 4px auto 14px;
 +      object-fit: contain;
-+      image-rendering: pixelated;
++    }
++    .profile-icon[src$=".gif"] { image-rendering: pixelated; }
++
+@@ -4394 +4435 @@
+-      grid-template-columns: repeat(3, minmax(0, 1fr));
++      grid-template-columns: repeat(5, minmax(0, 1fr));
+@@ -4398 +4439 @@
+-    @media (max-width: 1080px) {
++    @media (max-width: 1060px) {
+@@ -4400,3 +4441,4 @@
+-    }
+-
+-    @media (max-width: 620px) {
++      .gauge-grid .gauge:last-child { grid-column: 1 / -1; }
 +    }
 +
-@@ -4984,0 +5015 @@
++    @media (max-width: 520px) {
+@@ -4457 +4499,2 @@
+-      font: 900 19px ui-sans-serif, system-ui, sans-serif;
++      font: 900 16px ui-sans-serif, system-ui, sans-serif;
++      font-variant-numeric: tabular-nums;
+@@ -4471,0 +4515 @@
++    .gauge-value-arc[stroke-dasharray="0.00 100"] { stroke-linecap: butt; }
+@@ -4748 +4792 @@
+-          stops the other one first.
++          stops the current profile first.
+@@ -4763 +4807 @@
+-            2 FreeToken profiles — both bind :8081, so only one may be active at a time
++            Loading FreeToken profiles…
+@@ -4984,0 +5029 @@
 +      if (name.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
-@@ -5240,0 +5272,3 @@
-+            ${profile.key === "freetoken-nemochonk-nano"
-+              ? '<img class="nano-mascot" src="/static/brand/mistral-5-nano.gif" alt="Mistral Nano" width="116" height="116"/>'
-+              : ""}
-@@ -8378,0 +8413 @@
+@@ -5217,0 +5263 @@
++      const icon = modelIconSrc(profile.key);
+@@ -5240,0 +5287 @@
++            ${icon ? `<img class="profile-icon" src="${icon}" alt="" width="116" height="116"/>` : ""}
+@@ -5273,0 +5321,2 @@
++      document.getElementById("profiles-note").textContent =
++        `${data.profiles.length} FreeToken profiles · One active at a time on port 8081`;
+@@ -5585 +5634 @@
+-        sub: "SM occupancy",
++        sub: "GPU busy time",
+@@ -5815 +5864 @@
+-        ["Drafts verified", fmtInt(spec.drafts)],
++        ["Blocks verified", fmtInt(spec.drafts)],
+@@ -5850,3 +5899,2 @@
+-      if (isNum(data.spec_positions) && data.spec_positions > 0) {
+-        lengthSpec.max = 1 + data.spec_positions;
+-      }
++      lengthSpec.max = isNum(data.spec_positions) && data.spec_positions > 0
++        ? 1 + data.spec_positions : 6;
+@@ -5860,3 +5908,4 @@
+-      perfNote.textContent = isNum(data.spec_window_seconds)
+-        ? `${model} · live engine counters · MTP over ${fmtNum(data.spec_window_seconds, 1)} s · /v1/stats`
+-        : `${model} · live engine counters · /v1/stats`;
++      const scope = data.spec_since_start ? "MTP acceptance since startup"
++        : isNum(data.spec_window_seconds) ? `MTP over ${fmtNum(data.spec_window_seconds, 1)} s`
++        : "Awaiting MTP data";
++      perfNote.textContent = `${model} · Live rates · ${scope} · /v1/stats`;
+@@ -8378,0 +8428 @@
 +      if (value.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
 --- a/test_app.py
 +++ b/test_app.py
 @@ -23,0 +24 @@
 +    FREETOKEN_NANO_SERVICE,
-@@ -113 +114,7 @@
+@@ -113 +114,9 @@
 -        self.assertEqual(set(PROFILES.keys()), {"freetoken-glm53-mtp", "freetoken-qwen4"})
 +        self.assertEqual(set(PROFILES.keys()), {"freetoken-glm53-mtp", "freetoken-qwen4", "freetoken-nemochonk-nano"})
 +
@@ -55,13 +133,37 @@
 +        self.assertEqual(PROFILES["freetoken-nemochonk-nano"].service, "freetoken-nemochonk-nano.service")
 +        for page in (HTML, CHAT_HTML):
 +            self.assertIn("/static/brand/mistral-5-nano.gif", page)
-+        self.assertIn('class="nano-mascot"', HTML)
-@@ -139 +146 @@
++        self.assertIn('class="profile-icon"', HTML)
++        self.assertIn("modelIconSrc(profile.key)", HTML)
++        self.assertNotIn("2 FreeToken profiles", HTML)
+@@ -139 +148 @@
 -        self.assertEqual(units, [FREETOKEN_GLM53_MTP_SERVICE, FREETOKEN_QWEN4_SERVICE])
 +        self.assertEqual(units, [FREETOKEN_GLM53_MTP_SERVICE, FREETOKEN_QWEN4_SERVICE, FREETOKEN_NANO_SERVICE])
-@@ -342 +349 @@
+@@ -342 +351 @@
 -        self.assertEqual(len(state["profiles"]), 2)
 +        self.assertEqual(len(state["profiles"]), 3)
-@@ -635 +642 @@
+@@ -593 +602 @@
+-        self.assertIn("stops the other one first", HTML)
++        self.assertIn("stops the current profile first", HTML)
+@@ -635 +644 @@
 -        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg"})
 +        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg", "mistral-5-nano.gif"})
+@@ -1073,0 +1083,18 @@
++    def test_idle_ratios_use_lifetime_totals_while_rates_decay(self):
++        stats = dict(FREETOKEN_STATS, speculative=spec_counters(6, 12, 4, [3, 2, 1]))
++        reports, _ = self.run_sampler(app.PerfSampler(), [stats, stats], [0.0, 12.0])
++        idle = reports[-1]
++        self.assertTrue(idle["spec_since_start"])
++        self.assertEqual(idle["spec"]["acceptance_rate"], 0.5)
++        self.assertEqual(idle["spec"]["mean_acceptance_length"], 2.5)
++        self.assertEqual(idle["spec"]["per_position"], [0.75, 0.5, 0.25])
++        self.assertEqual(idle["throughput"]["accepted_tps"], 0.0)
++        self.assertEqual(idle["spec"]["drafts"], 0)
++
++    def test_instance_change_clears_history_even_when_blocks_increase(self):
++        a = dict(FREETOKEN_STATS, instance_id="a", speculative=spec_counters(3, 3, 1, [1, 1, 1]))
++        b = dict(FREETOKEN_STATS, instance_id="b", speculative=spec_counters(1, 6, 2, [1, 0, 0]))
++        reports, _ = self.run_sampler(app.PerfSampler(), [a, b], [0.0, 2.0])
++        self.assertIsNone(reports[-1]["spec_window_seconds"])
++        self.assertEqual(reports[-1]["spec"]["acceptance_rate"], 1 / 6)
++
