@@ -33,6 +33,7 @@ def profile(name):
     if name == "nemochonk-nano":
         # ExecStop uses the same explicit kill as the GLM and Qwen units.
         print("SuccessExitStatus=SIGKILL 137")
+        print("Environment=FREETOKEN_NANO_DRAFT_GRAPHS=1")
     if name == "glm53-mtp":
         # Keep the existing KV floor. Let auto-sizing spend the extra VRAM on expert slots.
         print("Environment=MEMORY_RATIO=0.93")
