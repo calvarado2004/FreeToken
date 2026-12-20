@@ -1119,6 +1119,9 @@ def main(argv: list[str] | None = None, prog: str = "ft bench bw") -> int:
     p.add_argument("--gpu", type=single_gpu_arg, default=None,
                    help="GPU to bench: a GPU UUID (GPU-xxxx..., as nvidia-smi -L prints) or an "
                         "nvidia-smi index (default: the first visible GPU)")
+    p.add_argument("--tensor-parallel-size", "--tp-size", type=_positive_int, default=1, dest="tp_size",
+                   help="bench --model checkpoints with the expert slice one rank serves at this TP size (the engine "
+                        "looks its rows up by the rank-local intermediate)")
     p.add_argument("--cpu-threads", type=_nonneg_int, default=0,
                    help="CPU worker threads (0 = one per physical core)")
     p.add_argument("--cpu-iters", type=_positive_int, default=8, help="STREAM read passes to time")
@@ -1137,6 +1140,10 @@ def main(argv: list[str] | None = None, prog: str = "ft bench bw") -> int:
     except (ValueError, RuntimeError) as e:
         p.error(str(e))
 
+    if ns.tp_size > 1:
+        from freetoken.distributed import set_tp_info
+
+        set_tp_info(rank=0, size=ns.tp_size)  # checkpoint_layer_kinds reads it: every rank serves the same slice shape
     models = tuple(m for m in ns.model or () if m in WORKLOADS)
     checkpoints = tuple(m for m in ns.model or () if m not in WORKLOADS)
     dtypes = ns.dtype

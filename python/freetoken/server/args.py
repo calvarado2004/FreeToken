@@ -39,6 +39,8 @@ def _nvfp4_entry(value: str) -> str:
 class ServerArgs(SchedulerConfig):
     server_host: str = "127.0.0.1"
     server_port: int = 1919
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
     # kept out of repr: parse_args logs the whole ServerArgs
     api_key: str | None = field(default=None, repr=False)
     num_tokenizer: int = 0
@@ -57,6 +59,11 @@ class ServerArgs(SchedulerConfig):
     # "model": fill unspecified request sampling params from generation_config.json
     # (temperature/top_k/top_p), like sglang. "none": use framework defaults only.
     sampling_defaults: str = "model"
+    # Operator defaults for unspecified request sampling params, applied over the
+    # checkpoint's (for models whose generation_config.json omits the vendor's values).
+    default_temperature: float | None = None
+    default_top_p: float | None = None
+    default_top_k: int | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -203,6 +210,15 @@ def parse_args(
 
         return gpu_arg(value)
 
+    def _unit_fraction(value: str) -> float:
+        try:
+            fraction = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be a number in [0, 1]") from exc
+        if not 0 <= fraction <= 1:
+            raise argparse.ArgumentTypeError("must be in [0, 1]")
+        return fraction
+
     def _infer_tool_call_parser(model_path: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
@@ -288,6 +304,8 @@ def parse_args(
             return "ricursive"
         if "flint" in marker:
             return "flint"
+        if cfg.get("model_type") == "nemochonk":
+            return "nemochonk"
         if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
             return "gpt_oss"
         if "deepseek" in marker and any(
@@ -368,6 +386,82 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--speculative-dspark",
+        action="store_true",
+        dest="speculative_dspark",
+        default=False,
+        help=(
+            "DeepSeek-V4 only: build the checkpoint's dSpark drafter (the mtp.* stack) "
+            "for block speculative decoding. Off by default because the drafter's own "
+            "routed experts enlarge the host expert banks and the GPU slot cache. Fails "
+            "at config time if the checkpoint ships no dSpark weights."
+        ),
+    )
+
+    parser.add_argument(
+        "--speculative-mtp",
+        action="store_true",
+        dest="speculative_mtp",
+        default=False,
+        help=(
+            "GLM-5.3-Flash only: serve the checkpoint's MTP layer (num_nextn_predict_layers) "
+            "as the speculative drafter. Its routed experts join the host banks and the GPU "
+            "expert cache as one more MoE layer."
+        ),
+    )
+
+    parser.add_argument(
+        "--speculative-mtp-steps",
+        type=_positive_int,
+        default=ServerArgs.speculative_mtp_steps,
+        help="GLM-5.3-Flash MTP: draft tokens proposed (and verified) per speculative block.",
+    )
+
+    parser.add_argument(
+        "--speculative-mtp-thinking-steps",
+        type=int,
+        default=ServerArgs.speculative_mtp_thinking_steps,
+        help="GLM-5.3-Flash MTP: draft tokens per block while the request is still thinking (0: same as --speculative-mtp-steps).",
+    )
+
+    parser.add_argument(
+        "--dspark-fallback-acceptance",
+        type=_parse_moe_cache_rate,
+        default=ServerArgs.dspark_fallback_acceptance,
+        help=(
+            "Experimental request-local DSpark fallback threshold in [0, 1]. "
+            "After measured proposal acceptance falls below this value, temporarily "
+            "use ordinary target decode; 0 disables the fallback."
+        ),
+    )
+
+    parser.add_argument(
+        "--dspark-fallback-min-drafted",
+        type=_positive_int,
+        default=ServerArgs.dspark_fallback_min_drafted,
+        help="Minimum measured DSpark proposals before evaluating the fallback.",
+    )
+
+    parser.add_argument(
+        "--dspark-fallback-steps",
+        type=_positive_int,
+        default=ServerArgs.dspark_fallback_steps,
+        help="Ordinary target-decode steps before probing DSpark again.",
+    )
+
+    parser.add_argument(
+        "--distributed-timeout",
+        type=float,
+        default=ServerArgs.distributed_timeout,
+        help=(
+            "Seconds a tensor-parallel collective waits before failing. The first one is "
+            "the post-load memory all-reduce, which ranks reach minutes apart on a large "
+            "MoE checkpoint, so the default is sized for that load skew; lower it to make "
+            "a hung rank fail faster."
+        ),
+    )
+
+    parser.add_argument(
         "--max-running-requests",
         type=int,
         dest="max_running_req",
@@ -438,6 +532,19 @@ def parse_args(
         help="Require this key on every route except /health, sent as "
         "'Authorization: Bearer <key>' or 'x-api-key: <key>'. Defaults to $FREETOKEN_API_KEY; "
         "unset serves without authentication.",
+    )
+    parser.add_argument(
+        "--ssl-certfile",
+        type=str,
+        default=ServerArgs.ssl_certfile,
+        help="PEM certificate chain for HTTPS. Requires --ssl-keyfile.",
+    )
+
+    parser.add_argument(
+        "--ssl-keyfile",
+        type=str,
+        default=ServerArgs.ssl_keyfile,
+        help="PEM private key for HTTPS. Requires --ssl-certfile.",
     )
 
     parser.add_argument(
@@ -684,6 +791,21 @@ def parse_args(
         ),
     )
 
+    for flag, kind, what in (
+        ("--default-temperature", float, "temperature"),
+        ("--default-top-p", float, "top_p"),
+        ("--default-top-k", int, "top_k"),
+    ):
+        parser.add_argument(
+            flag,
+            type=kind,
+            default=None,
+            help=(
+                f"Default {what} for requests that omit it. Overrides the value from "
+                "--sampling-defaults; a request's own value always wins."
+            ),
+        )
+
     parser.add_argument(
         "--served-model-name",
         type=str,
@@ -695,7 +817,7 @@ def parse_args(
         "--tokenizer-mode",
         type=str,
         default="auto",
-        choices=["auto", "hf", "dsv4", "dsv41", "qwen4"],
+        choices=["auto", "hf", "dsv4", "dsv41", "qwen4", "nemochonk"],
         help=(
             "How chat prompts become token ids. 'hf' renders the chat template; 'dsv4', 'dsv41' "
             "and 'qwen4' use that family's chat encoder. 'auto' picks the encoder for DeepSeek-V4, DeepSeek-V4.1 "
@@ -734,7 +856,7 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm", "nemochonk",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
@@ -960,6 +1082,16 @@ def parse_args(
             "0 = never fetch (all misses on CPU); large = behaves like plain offload."
         ),
     )
+    parser.add_argument(
+        "--moe-hybrid-fetch-fraction",
+        type=_unit_fraction,
+        default=ServerArgs.moe_hybrid_fetch_fraction,
+        help=(
+            "For --moe-strategy hybrid: explicitly fetch this fraction of each step's "
+            "expert misses over PCIe. Overrides --moe-hybrid-max-fetch and the cached "
+            "auto bandwidth profile. Intended for measured NUMA/TP contention tuning."
+        ),
+    )
 
     parser.add_argument(
         "--moe-host-pool",
@@ -1113,6 +1245,15 @@ def parse_args(
     # resolve some arguments
     run_shell |= kwargs.pop("shell_mode")
     kwargs["shell_mode"] = run_shell
+    if bool(kwargs["ssl_certfile"]) != bool(kwargs["ssl_keyfile"]):
+        parser.error("--ssl-certfile and --ssl-keyfile must be provided together")
+    if run_shell and kwargs["ssl_certfile"]:
+        parser.error("TLS is not supported with --shell-mode")
+    for option in ("ssl_certfile", "ssl_keyfile"):
+        if kwargs[option]:
+            kwargs[option] = os.path.expanduser(kwargs[option])
+            if not os.path.isfile(kwargs[option]) or not os.access(kwargs[option], os.R_OK):
+                parser.error(f"cannot read {option}")
     if run_shell:
         kwargs["cuda_graph_max_bs"] = 1
         kwargs["max_running_req"] = 1
@@ -1135,6 +1276,9 @@ def parse_args(
 
     if kwargs["model_path"].startswith("~"):
         kwargs["model_path"] = os.path.expanduser(kwargs["model_path"])
+    for tls_path in ("ssl_certfile", "ssl_keyfile"):
+        if kwargs[tls_path] and kwargs[tls_path].startswith("~"):
+            kwargs[tls_path] = os.path.expanduser(kwargs[tls_path])
 
     # every process reads the GGUF config, tokenizer workers included, so the choice travels in the environment
     from freetoken.models.gguf.mmproj import MMPROJ_ENV

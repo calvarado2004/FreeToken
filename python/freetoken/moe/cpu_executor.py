@@ -97,6 +97,62 @@ def leave_cores_to_pool(pool_cores) -> None:
         torch.set_num_threads(clamp)
 
 
+def _tp_core_share(cores: list[int]) -> list[int]:
+    """This rank's slice of ``cores`` when several TP ranks share one host.
+
+    Every rank sees the same affinity mask, so without this each rank pins its whole
+    worker pool to the SAME physical cores: N ranks then oversubscribe those cores N
+    times and the spin-barrier collapses. Ranks take contiguous blocks rather than
+    striding, which keeps one rank's threads on one socket.
+
+    A leftover from an uneven split stays unused: giving it to some ranks and not
+    others would desynchronize the per-layer CPU expert compute that every rank
+    finishes before the same collective.
+    """
+    from freetoken.distributed import try_get_parallel, try_get_tp_info
+
+    state = try_get_parallel()
+    if state is not None and state.expert_shard is not None:
+        return cores  # SplitExperts partitions the upstream pools itself.
+
+    info = try_get_tp_info()
+    if info is None or info.size <= 1:
+        return cores
+    # ``cores`` is already filtered by this process's affinity. When the engine has bound
+    # each rank to a NUMA node, that mask is ONE node's cpus and only the ranks on that
+    # node compete for them -- dividing by the full TP size would hand each rank a
+    # fraction of a fraction and leave most of the socket idle.
+    from freetoken.utils.numa import placement as numa_placement
+
+    placed = numa_placement()
+    siblings, index = (
+        (placed[2], placed[3]) if placed is not None else (info.size, info.rank)
+    )
+    per = len(cores) // siblings
+    if per < 1:  # fewer cores than ranks: let the OS schedule them
+        return cores
+    return cores[index * per: (index + 1) * per]
+
+
+def _smt_siblings_of(cores: list[int]) -> list[int]:
+    """Every logical CPU that shares a physical core with one of ``cores``."""
+    out: list[int] = []
+    for cpu in cores:
+        try:
+            with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
+                spec = f.read().strip()
+        except OSError:
+            out.append(cpu)
+            continue
+        for part in spec.split(","):
+            if "-" in part:
+                lo, hi = part.split("-")
+                out.extend(range(int(lo), int(hi) + 1))
+            elif part:
+                out.append(int(part))
+    return sorted(set(out))
+
+
 def physical_core_cpus() -> list[int]:
     """One logical CPU per physical core, restricted to this process's affinity.
 
@@ -121,7 +177,7 @@ def physical_core_cpus() -> list[int]:
         if key not in seen:
             seen.add(key)
             reps.append(cpu)
-    return reps or allowed or [0]
+    return _tp_core_share(reps or allowed or [0])
 
 
 # CPUs of a cgroup quota left beside the pool for the server's other threads. Measured on an EPYC 7B13 (quota 61.44)
@@ -208,7 +264,7 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
         except AttributeError:
             allowed = list(range(os.cpu_count() or 1))
         # physical-core reps first, then the rest of the logical CPUs.
-        order = reps + [c for c in allowed if c not in set(reps)]
+        order = reps + [c for c in _smt_siblings_of(reps) if c in allowed and c not in reps]
         if not order:
             order = [0]
         core_ids = [order[i % len(order)] for i in range(n)]

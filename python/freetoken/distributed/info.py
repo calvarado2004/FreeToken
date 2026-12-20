@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 
@@ -35,4 +36,18 @@ def try_get_tp_info() -> DistributedInfo | None:
     return _TP_INFO
 
 
-__all__ = ["DistributedInfo", "set_tp_info", "get_tp_info", "try_get_tp_info"]
+@contextmanager
+def replicated_tp():
+    """Build modules as at TP=1 inside a TP>1 process: every layer made in the block holds the full
+    weights and never communicates (layers read the TP size when they are built). For a small module
+    that each rank keeps a whole copy of, such as a speculative draft."""
+    global _TP_INFO
+    saved = _TP_INFO
+    _TP_INFO = DistributedInfo(0, 1)
+    try:
+        yield
+    finally:
+        _TP_INFO = saved
+
+
+__all__ = ["DistributedInfo", "set_tp_info", "get_tp_info", "try_get_tp_info", "replicated_tp"]

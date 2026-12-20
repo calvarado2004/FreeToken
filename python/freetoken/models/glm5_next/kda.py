@@ -23,61 +23,36 @@ free). Hybrid-radix track snapshots ride the per-chunk h (``return_h``).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import ShardPart, ShardSpec, get_parallel
-from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearRowParallel
-from freetoken.layers.linear import _LinearTPImpl
-from freetoken.layers.quantization.linear.base import Segments
+from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
+from freetoken.distributed import get_tp_info
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated, LinearRowParallel
 from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 
-# KDA's fused projections, in the one order the loader concatenates them (weight.py) and the op splits/shards them:
-# (checkpoint name, rows, split by head). Rows are "proj" (heads x head_dim), "heads" (one per head) or "head_dim"
-# (a low-rank width that feeds every head, so it stays whole).
-KDA_IN_PROJ = (
-    ("q_proj", "proj", True), ("k_proj", "proj", True), ("v_proj", "proj", True), ("b_proj", "heads", True),
-    ("f_a_proj", "head_dim", False), ("g_a_proj", "head_dim", False),
-)
-KDA_CONV = (("q_conv1d", "proj", True), ("k_conv1d", "proj", True), ("v_conv1d", "proj", True))
-# the conv runs over in_proj's leading q|k|v rows as one stream
-assert [n.removesuffix("_proj") for n, _, _ in KDA_IN_PROJ[: len(KDA_CONV)]] == [
-    n.removesuffix("_conv1d") for n, _, _ in KDA_CONV
-]
+class KDAVerifyRows(NamedTuple):
+    """One KDA layer's inputs over a speculative verify, kept until acceptance is known.
 
+    The verify writes only the anchor row's recurrent state (the anchor is always kept);
+    commit replays the accepted draft rows on top of it and rebuilds the conv window from
+    the pre-verify ``window`` plus the accepted rows' raw conv inputs.
+    """
 
-def kda_segments(table, num_heads: int, head_dim: int) -> Segments:
-    """``ShardPart``s of a fused KDA projection over ``num_heads`` heads."""
-    rows = {"proj": num_heads * head_dim, "heads": num_heads, "head_dim": head_dim}
-    return tuple(ShardPart(rows[kind], max_ways=None if split else 1) for _, kind, split in table)
-
-
-class _KdaInProjLinear(_LinearTPImpl):
-    """GLM-5.3 KDA fused q|k|v|b|f_a|g_a input projection: q|k|v|b split by head across TP; low-rank f_a|g_a stay whole."""
-
-    split_axis = 0
-
-    def __init__(
-        self,
-        input_size: int,
-        segments: Segments,
-        *,
-        quant_config=None,
-        prefix: str = "",
-    ):
-        group = get_parallel().tp
-        tp_output_sizes = [div_even(part.size, part.ways_for(group.size)) for part in segments]
-        super().__init__(
-            input_size, sum(part.size for part in segments), input_size, sum(tp_output_sizes), has_bias=False,
-            output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
-            group=group, segments=segments,
-        )
+    layer: "Glm5NextKDA"
+    live: torch.Tensor      # [N] int64 live state slot per request
+    window: torch.Tensor    # [N, conv_dim, kernel-1] conv state before the verify
+    conv_in: torch.Tensor   # [total, conv_dim] raw (pre-conv) inputs
+    q: torch.Tensor         # [1, total, H, D] post-conv
+    k: torch.Tensor
+    v: torch.Tensor
+    g: torch.Tensor         # [total, H*D] raw forget-gate logits
+    beta: torch.Tensor      # [total, H] raw beta logits
 
 
 class _DepthwiseConv1d(BaseOP):
@@ -91,55 +66,44 @@ class _DepthwiseConv1d(BaseOP):
 class Glm5NextKDA(BaseOP):
     """KDA op; state is held in ``ctx.linear_state_pool`` keyed by the request's
     linear slot (``FLAMetadata.cache_indices``). Parameter names follow the
-    checkpoint modulo two load-time fusions (see weight.py): ``in_proj`` is
-    q|k|v|b|f_a|g_a concatenated, ``conv1d`` is q|k|v conv concatenated."""
+    checkpoint modulo load-time fusions (see weight.py): ``in_proj`` is q|k|v|b
+    concatenated, ``in_proj_fg`` is f_a|g_a, ``conv1d`` is q|k|v conv concatenated.
+
+    Under TP a rank owns whole heads: q|k|v|b, the f_b/g_b up-projections, the conv
+    channels, A_log and dt_bias split per head, o_proj is row-parallel. The rank-128
+    f_a/g_a bottleneck and the per-head-dim o_norm stay replicated."""
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
-        tp = get_parallel().tp
         self.layer_id = layer_id
-        # under --tp N each rank runs N-th of the heads, with their state, and the outputs sum
-        self.num_heads = args.linear_num_heads // tp.size
+        self.num_heads = div_even(args.linear_num_heads, get_tp_info().size)  # this rank's heads
         self.head_dim = args.linear_head_dim
         self.proj_size = self.num_heads * self.head_dim  # H * D
-        self.conv_dim = sum(part.size for part in kda_segments(KDA_CONV, self.num_heads, self.head_dim))  # merged q|k|v stream
+        full_p = args.linear_num_heads * self.head_dim
+        self.conv_dim = 3 * self.proj_size  # merged q|k|v stream
         self.conv_kernel_size = args.linear_conv_kernel_dim
         self.lower_bound = args.linear_lower_bound
         self.scale = self.head_dim**-0.5
 
         p, h, d = self.proj_size, self.num_heads, self.head_dim
-        full_in_proj = kda_segments(KDA_IN_PROJ, args.linear_num_heads, d)
-        # one fused input GEMM over q|k|v|b|f_a|g_a (KDA_IN_PROJ): this rank's heads of q|k|v|b, the whole f_a|g_a
-        self._in_proj_split = [part.size for part in kda_segments(KDA_IN_PROJ, h, d)]
-        # the forward reads q|k|v as the one conv stream, then b, f_a, g_a
-        self._stream_split = [self.conv_dim, *self._in_proj_split[len(KDA_CONV):]]
-        self.in_proj = _KdaInProjLinear(
-            args.hidden_size,
-            full_in_proj,
-            quant_config=config.quant,
-            prefix=f"{prefix}.in_proj",
+        # q|k|v|b split by head; the f_a|g_a bottleneck is not per-head, so it is a replicated GEMM
+        self.in_proj = LinearColParallelMerged(
+            args.hidden_size, [full_p, full_p, full_p, args.linear_num_heads], has_bias=False,
+            quant_config=config.quant, prefix=f"{prefix}.in_proj",
+        )
+        self.in_proj_fg = LinearReplicated(
+            args.hidden_size, 2 * d, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.in_proj_fg",
         )
         # Low-rank gate up-projections (128 -> 8192): forget gate and output gate.
-        full_proj = args.linear_num_heads * d
-        self.f_b_proj = LinearColParallel(
-            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj",
-        )
-        self.g_b_proj = LinearColParallel(
-            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj",
-        )
+        self.f_b_proj = LinearColParallelMerged(d, [full_p], has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj")
+        self.g_b_proj = LinearColParallelMerged(d, [full_p], has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj")
         self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size)
-        self.conv1d.register_shard("weight", ShardSpec(0, kda_segments(KDA_CONV, args.linear_num_heads, d)))
         # Gate params stay fp32 (exp/sigmoid precision; the kernels read fp32).
         # models/weight.py exempts *.A_log / *.dt_bias from the model-dtype downcast.
         self.A_log = torch.empty(h, dtype=torch.float32)
         self.dt_bias = torch.empty(p, dtype=torch.float32)
-        self.register_shard("A_log", ShardSpec(0))
-        self.register_shard("dt_bias", ShardSpec(0))
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
-        self.o_proj = LinearRowParallel(
-            full_proj, args.hidden_size, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.o_proj",
-        )
+        self.o_proj = LinearRowParallel(full_p, args.hidden_size, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.o_proj")
 
     def _conv_weight(self) -> torch.Tensor:
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel]
@@ -171,8 +135,8 @@ class Glm5NextKDA(BaseOP):
             fla = build_fla_metadata(batch, hidden_states.device, pool)
             batch.fla_metadata = fla
 
-        proj = self.in_proj.forward(hidden_states)
-        conv_in, b, f_a, g_a = torch.split(proj, self._stream_split, dim=-1)
+        conv_in, b = torch.split(self.in_proj.forward(hidden_states), [self.conv_dim, h], dim=-1)
+        f_a, g_a = torch.split(self.in_proj_fg.forward(hidden_states), [d, d], dim=-1)
         g1 = self.f_b_proj.forward(f_a)  # raw forget-gate logits [T, H*D]
         g2 = self.g_b_proj.forward(g_a)  # output-gate logits [T, H*D]
         li = pool.local_index(self.layer_id)
@@ -198,6 +162,10 @@ class Glm5NextKDA(BaseOP):
                 lower_bound=self.lower_bound,
                 scale=self.scale,
             )
+        elif getattr(batch, "spec_journal", None) is not None:
+            core_out = self._verify(conv_in, g1, b, pool, li, fla, batch.spec_journal)
+        elif getattr(batch, "phase", None) == "verify":
+            core_out = self._verify_dflash(conv_in, g1, b, pool, li, fla, dtype)
         else:
             x = conv_in.transpose(0, 1).contiguous()  # [conv_dim, total]
             mixed = causal_conv1d_varlen(
@@ -245,6 +213,115 @@ class Glm5NextKDA(BaseOP):
         out = self.o_norm.forward(core_out, g2.reshape(-1, d)).reshape(total, -1)
         return self.o_proj.forward(out.to(dtype))
 
+    def _verify_dflash(self, conv_in, g1, b, pool, li, fla, dtype) -> torch.Tensor:
+        """Speculative verify over equal anchor + drafts spans: every row's output as decode would give it.
+
+        The conv rolls the live window as if every row were accepted and parks each row's window in the
+        scratch; the recurrence reads the live state and writes it back after the ANCHOR row only (row 0 is
+        always kept; the draft rows' indices are -1), and every row's inputs go to the scratch for
+        ``KDAVerifyScratch.commit`` to replay the accepted ones. Fixed shapes, no host sync.
+        """
+        h, d, p = self.num_heads, self.head_dim, self.proj_size
+        total = conv_in.shape[0]
+        scratch = fla.verify_scratch
+        scratch.layers[li] = self
+        bs = fla.cu_seqlens.numel() - 1
+        span = total // bs
+        x = conv_in.reshape(bs, span, -1).transpose(1, 2)
+        mixed = causal_conv1d_verify(x, pool.conv_states[li], self._conv_weight(), fla.cache_indices, scratch.conv_window[li])
+        mixed = mixed.transpose(1, 2).reshape(total, -1)
+        q, k, v = (t.reshape(1, total, h, d).to(dtype) for t in torch.split(mixed, [p, p, p], dim=-1))
+        scratch.stash_rows(li, k[0], v[0], g1, b)
+        indices = torch.full((bs, span), -1, dtype=torch.int32, device=conv_in.device)
+        indices[:, 0] = fla.cache_indices
+        core_out, _ = _fused_recurrent(
+            q, k, v,
+            g=g1.view(1, total, h, d),
+            beta=b.view(1, total, h),
+            state_pool=pool.recurrent_states[li],
+            indices=indices,
+            cu_seqlens=fla.cu_seqlens,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+        )
+        return core_out
+
+    def _verify(self, conv_in, g1, b, pool, li, fla, journal) -> torch.Tensor:
+        """Speculative verify over equal ``1 + k`` spans per request (CUDA-graph safe).
+
+        Outputs every row exactly as decode would, but leaves the recurrent state at the
+        ANCHOR row: the kernel's 2-D state indices write row 0 into the live slot and skip
+        the draft rows (-1). The conv runs out of place over ``window | rows`` and writes
+        no state; :meth:`commit_verify` sets the window for the accepted prefix.
+        """
+        h, d, p = self.num_heads, self.head_dim, self.proj_size
+        total = conv_in.shape[0]
+        live = fla.cache_indices.to(torch.int64)
+        n_req = live.numel()
+        span = total // n_req
+        assert span * n_req == total, "a verify has equal spans of anchor + drafts"
+        window = pool.conv_states[li].index_select(0, live)  # [N, C, kernel-1]
+        x = torch.cat([window.to(conv_in.dtype), conv_in.view(n_req, span, -1).transpose(1, 2)], dim=-1)
+        mixed = torch.nn.functional.conv1d(x, self.conv1d.weight.to(x.dtype), groups=self.conv_dim)
+        mixed = (mixed * torch.sigmoid(mixed)).transpose(1, 2).reshape(total, -1)  # silu
+        q, k, v = (
+            t.reshape(1, total, h, d).contiguous()
+            for t in torch.split(mixed, [p, p, p], dim=-1)
+        )
+        indices = torch.full((n_req, span), -1, dtype=torch.int32, device=conv_in.device)
+        indices[:, 0] = fla.cache_indices
+        core_out, _ = _fused_recurrent(
+            q, k, v,
+            g=g1.view(1, total, h, d),
+            beta=b.view(1, total, h),
+            state_pool=pool.recurrent_states[li],
+            indices=indices,
+            cu_seqlens=fla.cu_seqlens,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+        )
+        journal.kda.append(KDAVerifyRows(self, live, window, conv_in, q, k, v, g1, b))
+        return core_out
+
+    def commit_verify(self, rows: KDAVerifyRows, accepted: list[int], span: int) -> None:
+        """Move each request's KDA state from the anchor row to its last accepted row."""
+        pool = get_global_ctx().linear_state_pool
+        li = pool.local_index(self.layer_id)
+        h, d = self.num_heads, self.head_dim
+        conv = pool.conv_states[li]
+        km1 = conv.shape[-1]
+        for i, n in enumerate(accepted):
+            base = i * span
+            slot = rows.live[i : i + 1]
+            seq = torch.cat(
+                [rows.window[i], rows.conv_in[base : base + n + 1].transpose(0, 1).to(conv.dtype)],
+                dim=-1,
+            )
+            conv.index_copy_(0, slot, seq[:, -km1:].unsqueeze(0))
+            if n == 0:
+                continue
+            lo, hi = base + 1, base + 1 + n
+            # Read the live slot at row 0 and write it back at the last row; -1 skips the rest.
+            indices = torch.full((1, n), -1, dtype=torch.int32, device=conv.device)
+            indices[0, 0] = slot[0]
+            indices[0, n - 1] = slot[0]
+            _fused_recurrent(
+                rows.q[:, lo:hi], rows.k[:, lo:hi], rows.v[:, lo:hi],
+                g=rows.g[lo:hi].reshape(1, n, h, d),
+                beta=rows.beta[lo:hi].reshape(1, n, h),
+                state_pool=pool.recurrent_states[li],
+                indices=indices,
+                cu_seqlens=torch.tensor([0, n], dtype=torch.int32, device=conv.device),
+                a_log=self.A_log,
+                dt_bias=self.dt_bias,
+                lower_bound=self.lower_bound,
+                scale=self.scale,
+            )
+
 
 def _fused_recurrent(
     q, k, v, g, beta, state_pool, indices, cu_seqlens,
@@ -269,4 +346,4 @@ def _fused_recurrent(
     )
 
 
-__all__ = ["Glm5NextKDA"]
+__all__ = ["Glm5NextKDA", "KDAVerifyRows"]

@@ -7,6 +7,8 @@ import gc
 import itertools
 import math
 import os
+import time
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, NamedTuple, Tuple
 
@@ -21,6 +23,7 @@ from freetoken.distributed import (
     create_pynccl_impl,
     destroy_parallel_state,
     get_parallel,
+    get_tp_info,
     set_parallel_state,
     set_tp_info,
     shard_weights,
@@ -32,6 +35,9 @@ from freetoken.layers.quantization import LayerKind, QuantBackend, QuantKind, fi
 from freetoken.layers.quantization.names import name_set
 from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
+from freetoken.utils.numa import numa_nodes
+from freetoken.utils.numa import placement as numa_placement
+from freetoken.utils.numa import resolve_placement
 from freetoken.models import create_model, load_weight
 from freetoken.models.weight import ftw_lacks_vision
 from freetoken.moe import is_offload_moe_strategy
@@ -248,10 +254,13 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
         # verify steps run on the decode part; a prefill part that captures on device serves them better
         logger.info_rank0(f"speculative decoding: attention backend {config.attention_backend} -> {parts[0]}")
         override("attention_backend", parts[0])
+    elif graph == "none" and config.cuda_graph_max_bs == 0:
+        # no graphs at all: an eager verify runs each request's rows through the backend's extend path
+        logger.info_rank0(f"speculative decoding: {config.attention_backend} verifies eagerly (CUDA graphs are off)")
     elif graph == "none":
         raise ValueError(
             f"speculative decoding needs a decode attention backend that captures multi-row graphs "
-            f"(fa, triton or fi), got {config.attention_backend!r}"
+            f"(fa, triton or fi), got {config.attention_backend!r}; --cuda-graph-max-bs 0 verifies eagerly instead"
         )
 
 
@@ -449,8 +458,18 @@ def _make_dummy_weight_state_dict(
 ) -> Dict[str, torch.Tensor]:
     state_dict: Dict[str, torch.Tensor] = {}
     fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
     for key, param in model_state.items():
-        if param.dtype in fp8_dtypes:
+        if e8m0 is not None and param.dtype == e8m0:
+            # e8m0 is a bare exponent code (value = 2^(code-127)), so 127 is scale 1.0.
+            # It reports is_floating_point, but there is no normal_ kernel for it -- and a
+            # RANDOM exponent would scale a block by up to 2^127 anyway, so 1.0 is both the
+            # only fillable value and the only sane one. Without this a --dummy-weight run
+            # of any block-scaled model dies with "normal_kernel_cuda not implemented".
+            t = torch.empty(param.shape, dtype=param.dtype, device=device)
+            t.view(torch.uint8).fill_(127)
+            state_dict[key] = t
+        elif param.dtype in fp8_dtypes:
             # torch.randn is not implemented for fp8; fill via a uint8 view with small
             # codes (avoid NaN/inf fp8 encodings). Lets dummy-weight startup work for
             # block-fp8 models (the dense fp8 linears are fp8 regardless of moe_strategy).
@@ -525,10 +544,140 @@ def _materialize_loaded_weight_state_dict(
     return state_dict
 
 
+# FREETOKEN_SPEC_DEBUG=1 dumps the first few blocks' token flow.
+_SPEC_DEBUG = os.environ.get("FREETOKEN_SPEC_DEBUG", "0") == "1"
+# Diagnostic only: synchronize and report the first speculative cycles by stage.
+# Disabled by default because the per-cycle synchronization deliberately removes overlap.
+_SPEC_TIMING = os.environ.get("FREETOKEN_SPEC_TIMING", "0") == "1"
+# One-shot operator profile of the target verify. Explicit opt-in: Kineto adds
+# substantial CPU overhead and synchronizes CUDA when the table is emitted.
+_SPEC_PROFILE = os.environ.get("FREETOKEN_SPEC_PROFILE", "0") == "1"
+
 class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+
+
+def _cpu_moe_max_tokens(config: EngineConfig) -> int:
+    """Largest row count one CPU-expert task can receive.
+
+    Ordinary decode has one row per request.  DSpark target verification has the
+    anchor plus ``gamma`` proposal rows per request, while the draft itself has only
+    ``gamma``; therefore ``1 + gamma`` is the required upper bound.
+    """
+    rows_per_req = 1
+    dsv4 = getattr(config.model_config, "dsv4_args", None)
+    if getattr(dsv4, "dspark_enabled", False):
+        rows_per_req = 1 + max(
+            1, int(getattr(dsv4, "dspark_block_size", 1) or 1)
+        )
+    elif getattr(config, "speculative_mtp", False):
+        rows_per_req = 1 + max(1, int(config.speculative_mtp_steps))
+    max_reqs = max(config.max_running_req, config.cuda_graph_max_bs or 0, 1)
+    return max_reqs * rows_per_req
+
+
+def _added_token_id(model_path: str, content: str) -> int | None:
+    """An added special token's id from the checkpoint's tokenizer.json, or None."""
+    import json
+
+    try:
+        with open(os.path.join(model_path, "tokenizer.json")) as f:
+            added = json.load(f).get("added_tokens", [])
+    except (OSError, ValueError):
+        return None
+    return next((int(t["id"]) for t in added if t.get("content") == content), None)
+
+
+def _bind_rank_to_numa_node(tp_info, targets=None) -> None:
+    """Pin this rank to one NUMA node BEFORE it allocates anything.
+
+    The host expert banks are anonymous mmaps, so their pages land on whichever node
+    first TOUCHES them -- the loader's threads. Unbound, those threads scatter across
+    every socket, so a rank's banks end up interleaved and the CPU MoE pool, pinned to
+    one socket's cores, reads much of its experts across the interconnect. That is the
+    critical path: the hybrid backend computes most of each decode step's expert misses
+    there.
+
+    Binding first makes first-touch place a rank's banks on the node that will read
+    them, which also puts every socket's memory controller to work instead of one.
+    No-op on a single-node host.
+    """
+    # Resolve BEFORE the bind: binding narrows the affinity mask to one node, after
+    # which the topology looks single-node and the answer would be lost.
+    nodes = numa_nodes()
+    from freetoken.gpu_select import _visible_of_physical
+
+    devices = None
+    if targets:
+        devices = [int(t) if str(t).isdigit() else _visible_of_physical(t) for t in targets]
+    placement = resolve_placement(tp_info.rank, tp_info.size, devices)
+    if placement is None:
+        # Say WHY nothing happened, so "no NUMA lines" is never ambiguous between
+        # "single socket" and "the binding silently did not run".
+        logger.info_rank0(
+            f"NUMA: not placing ranks ({len(nodes)} usable node(s), "
+            f"tp_size={tp_info.size}) -- nothing to spread"
+        )
+        return
+    node, cpus, siblings, index = placement
+    try:
+        os.sched_setaffinity(0, cpus)
+    except (AttributeError, OSError) as exc:  # not Linux, or a restricted cpuset
+        from freetoken.utils.numa import reset_placement
+
+        reset_placement()
+        logger.warning(
+            f"NUMA rank{tp_info.rank}: could not pin to node {node} ({exc}); "
+            "expert banks may land on a remote node and decode will be slower"
+        )
+        return
+    # EVERY rank reports, not just rank 0. A placement bug shows up as ranks disagreeing
+    # with each other -- and that is invisible if only one of them speaks. This is
+    # exactly how a real bug hid here: the bind said "2 ranks on this node" while the
+    # thread split said 4, and only rank 0 was logging.
+    logger.info(
+        f"NUMA rank{tp_info.rank}/{tp_info.size}: node {node} of {len(nodes)} | "
+        f"cpus {cpus[0]}..{cpus[-1]} ({len(cpus)}) | "
+        f"{siblings} rank(s) here, I am #{index} | banks first-touch local"
+    )
+
+
+def _share_cpu_threads_across_ranks(tp_size: int) -> None:
+    """Split the machine's CPU threads across the TP ranks, before any tensor work.
+
+    torch sizes its intra-op pool from the WHOLE machine, and every rank does the same,
+    so N ranks each start a machine-sized pool and oversubscribe every core N times.
+    Measured on a 40-core / 80-thread host at TP=4: 117 threads per rank, 468 in total,
+    ~6x the hardware, all of it contending through the weight load -- which is thread-
+    bound (host-side copies into the expert banks), not disk-bound. The NVMe sat at
+    187 MB/s while the CPU ran at 92% user.
+
+    The engine already narrows threads once the pinned CPU MoE pool exists; this covers
+    everything BEFORE that, the weight load included. Honour an explicit OMP_NUM_THREADS.
+    """
+    if tp_size <= 1 or os.environ.get("OMP_NUM_THREADS"):
+        return
+    # Count what this rank may actually run on, not what the machine has. After the NUMA
+    # bind above, the affinity mask is one node -- dividing the whole machine by tp_size
+    # would under-count every rank by the number of nodes.
+    try:
+        allowed = len(os.sched_getaffinity(0))
+    except AttributeError:
+        allowed = os.cpu_count() or tp_size
+    placed = numa_placement()
+    siblings = placed[2] if placed is not None else tp_size
+    per_rank = max(1, allowed // siblings)
+    if per_rank < torch.get_num_threads():
+        torch.set_num_threads(per_rank)
+        from freetoken.distributed import get_tp_info
+
+        logger.info(
+            f"NUMA rank{get_tp_info().rank}/{tp_size}: torch intra-op threads "
+            f"{torch.get_num_threads()} | {allowed} cpus visible | "
+            f"{siblings} rank(s) share them"
+        )
 
 
 class Engine:
@@ -539,6 +688,12 @@ class Engine:
         # True when the family opts into ShardSpec dense slicing + split routed experts under --tp > 1
         self._uses_shard_specs = _validate_parallel(config, tp)
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
+        if getattr(config, "speculative_mtp", False):
+            # A rank process receives the config pickled, without __post_init__: the weight
+            # readers re-parse the checkpoint here and must see the same MTP layers.
+            from freetoken.models.glm5_next.args import set_mtp_enabled
+
+            set_mtp_enabled(True)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
 
@@ -546,6 +701,14 @@ class Engine:
 
         self.device = bind_assigned_gpu(config.tp_info.rank)
         _adjust_config(config)
+        if getattr(config.model_config, "model_type", None) == "nemochonk" and tp.size > 1:
+            from freetoken.models.nemochonk.config import bind_numa_worker
+
+            bind_numa_worker(tp.rank, self.device.index)
+        elif not self._uses_shard_specs:
+            targets = getattr(config, "gpu_assigned", None) or getattr(config, "gpu", None)
+            _bind_rank_to_numa_node(config.tp_info, targets)
+            _share_cpu_threads_across_ranks(config.tp_info.size)
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
         # two: overlap scheduling launches the next prefill before the previous one is drained
@@ -579,6 +742,13 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
+        configure_phases = getattr(self.model, "configure_speculative_phases", None)
+        if config.speculative_mtp and configure_phases is not None:
+            thinking = config.speculative_mtp_thinking_steps or None
+            configure_phases(_added_token_id(config.model_path, "</think>"), thinking)
+            self.model._model_path = config.model_path  # the MTP probe's FP8 reference reads it
+            # The graph runner captures one verify graph per anchor + prefix width.
+            self.model.speculative_verify_block_size = int(config.speculative_mtp_steps)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 
@@ -593,6 +763,19 @@ class Engine:
         self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.speculative_algorithm is not None else None
         post_weights_free = self._sync_get_memory()[0]
         self._weights_bytes = self._baseline_free - post_weights_free
+        # What the parameters declare vs what the load actually cost. Every byte of the gap
+        # is resident-but-unaccounted (staging buffers, per-layer scratch) and comes straight
+        # out of the MoE-cache + KV budget, so surface it instead of leaving it to arithmetic
+        # on the cache-sizing line.
+        declared = sum(t.numel() * t.element_size() for t in self.model.state_dict().values())
+        logger.info_rank0(
+            f"Weights: {mem_GB(declared)} declared by parameters, "
+            f"{mem_GB(self._weights_bytes)} measured on device "
+            f"(torch allocator holds {mem_GB(torch.cuda.memory_allocated(self.device))} live, "
+            f"{mem_GB(torch.cuda.memory_reserved(self.device))} reserved; "
+            f"peak {mem_GB(torch.cuda.max_memory_reserved(self.device))}). "
+            "A gap between 'reserved' and 'measured' is held OUTSIDE the allocator."
+        )
         # Pool-budget baseline for the desktop cache sliders: free VRAM after the weights are
         # resident but before ANY runtime cache pool (MoE expert cache below, KV pages, GDN
         # state) is allocated. This is the stable "if all free VRAM went to one pool" budget —
@@ -601,6 +784,13 @@ class Engine:
         self._post_weights_free = post_weights_free
         self.moe_offload_cache = None
         self.cpu_moe_executor = None
+        # Speculative accounting: acceptance rate is the one number that says whether
+        # speculation is paying for itself, and it cannot be inferred from tokens/s.
+        self._spec_accepted = 0
+        self._spec_debug_left = 6
+        self._spec_drafted = 0
+        self._spec_timing_left = 12
+        self._spec_profile_left = 1
         # Host-side auxiliary stores (--embed-weights host tables, qwen4_exp's pinned PLE table): after the weights so a
         # load failure is not masked, before the MoE offload cache so the bank residency
         # planning sees the pin quota the table already spent.
@@ -698,6 +888,8 @@ class Engine:
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        if getattr(config.model_config, "model_type", None) == "nemochonk" and tp.size > 1:
+            self.sampler.sampling_group = tp
 
         # padded rows replay this request, so it carries one token per decode row
         self.dummy_req = Req(
@@ -726,9 +918,28 @@ class Engine:
 
         # ======================= Graph capture initialization ========================
         self.graph_runner = self._make_graph_runner(config.cuda_graph_bs, init_free_memory, aligned_max_seq_len)
+        self._init_dspark_adaptive_verification()
         if config.attention_backend.split(",")[0] == "triton":
             # Prefill runs on the first comma part; warm its autotune cache.
             self._warmup_prefill()
+
+    def log_distribution_summary(self) -> None:
+        """Gather final TP placement and print it immediately before readiness."""
+        from freetoken.engine.distribution import (
+            format_distribution_summary,
+            local_distribution_snapshot,
+        )
+
+        tp = get_tp_info()
+        rows: list[dict[str, Any] | None] = [None] * tp.size
+        torch.distributed.all_gather_object(
+            rows,
+            local_distribution_snapshot(self),
+            group=self.tp_cpu_group,
+        )
+        if tp.is_primary():
+            for line in format_distribution_summary([row for row in rows if row is not None]):
+                logger.info(line)
 
     def _place_experts(self, config: EngineConfig):
         """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
@@ -1185,6 +1396,21 @@ class Engine:
         MoE layer's kind (format, options, expert shape, top_k, CPU worker threads); a layer
         without a row keeps the fixed cap of 1.
         """
+        explicit_fraction = config.moe_hybrid_fetch_fraction
+        if explicit_fraction is not None:
+            if not math.isfinite(explicit_fraction) or not 0.0 <= explicit_fraction <= 1.0:
+                raise ValueError(
+                    "--moe-hybrid-fetch-fraction must be finite and in [0, 1], "
+                    f"got {explicit_fraction!r}"
+                )
+            cache.hybrid_max_fetch = cache.num_experts  # fraction becomes the cap
+            cache.hybrid_fetch_fraction = explicit_fraction
+            logger.info_rank0(
+                "--moe-hybrid-fetch-fraction: fetching %.1f%% of each decode "
+                "step's expert misses over PCIe",
+                explicit_fraction * 100.0,
+            )
+            return
         if config.moe_hybrid_max_fetch >= 0:
             return  # explicit fixed cap
         if self.split_experts and self.split_experts.shares_cpu_pools:
@@ -1281,6 +1507,13 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
+        # a DSV4 dSpark verify hands the CPU pool 1 + gamma rows per request
+        max_tokens = max(max_tokens, _cpu_moe_max_tokens(config))
+        # Match GraphRunner's explicit-size precedence, including an empty list.
+        if config.cuda_graph_bs is not None:
+            graph_enabled = bool(config.cuda_graph_bs)
+        else:
+            graph_enabled = config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
         executor = CpuMoeExecutor(
@@ -1509,6 +1742,7 @@ class Engine:
             self.spec.attach(self)
         # reuse the startup-resolved bs set (see above)
         self.graph_runner = self._make_graph_runner(prior_graph_bs, free_min, aligned_max_seq_len)
+        self._init_dspark_adaptive_verification()
 
     def _make_graph_runner(self, cuda_graph_bs, free_memory: int, max_seq_len: int) -> GraphRunner:
         """The target's graphs: the decode family, or with speculative decoding the verify family in its place."""
@@ -1536,11 +1770,539 @@ class Engine:
             mrope=config.model_config.model_is_mrope,
             out_dtype=torch.float32,
             linear_backend=self.linear_backend,
+            model=self.model,
+            vocab_size=config.model_config.vocab_size,
             **verify,
         )
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
         return runner
+
+    def _init_dspark_adaptive_verification(self) -> None:
+        """Install the paper's measured-cost scheduler when every prefix is captured."""
+        self._adaptive_verification = None
+        self._mtp_fallback = None
+        self._mtp_fallback_uid = None
+        curve = list(getattr(self.graph_runner, "spec_verify_cost_curve", ()) or ())
+        block_size = int(getattr(self.graph_runner, "spec_block_size", 0) or 0)
+        if self.config.speculative_mtp and self.config.dspark_fallback_acceptance > 0:
+            # MTP verifies eagerly (no profiled width curve), so it takes the acceptance
+            # circuit breaker alone: the same measured-acceptance rule DSpark uses.
+            from freetoken.models.deepseek_v4.dspark import DSparkAcceptanceFallback
+
+            self._mtp_fallback = DSparkAcceptanceFallback(
+                self.config.dspark_fallback_acceptance,
+                self.config.dspark_fallback_min_drafted,
+                self.config.dspark_fallback_steps,
+            )
+            logger.info_rank0(
+                "MTP acceptance fallback enabled: threshold=%.1f%%, min-drafted=%d, "
+                "target-only-steps=%d",
+                100.0 * self.config.dspark_fallback_acceptance,
+                self.config.dspark_fallback_min_drafted,
+                self.config.dspark_fallback_steps,
+            )
+        if not curve or block_size < 1:
+            return
+        if self.config.speculative_mtp:
+            # The profiled scheduler carries its own acceptance fallback; MTP prices widths
+            # with each proposal's draft probability in place of a confidence head.
+            self._mtp_fallback = None
+        if self.config.max_running_req != 1:
+            logger.warning_rank0(
+                "DSpark adaptive verification needs the paper's marker-tensor varlen "
+                "layout for request batches >1; using fixed gamma for this run"
+            )
+            return
+
+        # Every TP rank must select the same graph shape.  vLLM broadcasts its
+        # profiled cost curves from rank 0; do exactly that rather than letting
+        # small per-GPU timing noise choose different collective graphs.
+        tp = get_tp_info()
+        if tp.size > 1:
+            payload = [curve if tp.is_primary() else None]
+            torch.distributed.broadcast_object_list(
+                payload, src=0, group=self.tp_cpu_group
+            )
+            curve = payload[0]
+        from freetoken.models.deepseek_v4.dspark import DSparkAdaptiveVerification
+
+        self._adaptive_verification = DSparkAdaptiveVerification(
+            block_size,
+            curve,
+            self.device,
+            fallback_acceptance=self.config.dspark_fallback_acceptance,
+            fallback_min_drafted=self.config.dspark_fallback_min_drafted,
+            fallback_steps=self.config.dspark_fallback_steps,
+        )
+        if self.config.dspark_fallback_acceptance > 0:
+            logger.info_rank0(
+                "DSpark acceptance fallback enabled: threshold=%.1f%%, "
+                "min-drafted=%d, target-only-steps=%d",
+                100.0 * self.config.dspark_fallback_acceptance,
+                self.config.dspark_fallback_min_drafted,
+                self.config.dspark_fallback_steps,
+            )
+
+    def should_speculate(self, req: Req) -> bool:
+        """Return whether this request should pay for a DSpark draft this step."""
+        manager = self._adaptive_verification
+        if manager is None:
+            fallback = self._mtp_fallback_for(req)
+            if fallback is None:
+                return True
+            speculate, resumed = fallback.take_decision()
+            if resumed:
+                logger.info_rank0(
+                    "MTP fallback: request %d probing speculation after %d target-only steps",
+                    req.uid, fallback.cooldown_steps,
+                )
+            return speculate
+        return manager.should_speculate(req.uid)
+
+    def _mtp_fallback_for(self, req: Req):
+        fallback = getattr(self, "_mtp_fallback", None)
+        if fallback is not None and self._mtp_fallback_uid != req.uid:
+            fallback.reset()
+            self._mtp_fallback_uid = req.uid
+        return fallback
+
+    def speculative_width(self, req: Req, max_width: int) -> int:
+        """Per-request draft width; the model may narrow it (GLM MTP: shorter while thinking)."""
+        choose = getattr(self.model, "speculative_width", None)
+        return max_width if choose is None else int(choose(req, max_width))
+
+    def _record_dspark_acceptance(
+        self, req: Req, accepted: int, drafted: int
+    ) -> None:
+        manager = self._adaptive_verification
+        if manager is not None:
+            manager.record_acceptance(req.uid, accepted, drafted)
+            return
+        fallback = self._mtp_fallback_for(req)
+        if fallback is None:
+            return
+        trip = fallback.record(accepted, drafted)
+        if trip is not None:
+            rate, measured = trip
+            logger.info_rank0(
+                "MTP fallback: request %d accepted %.1f%% of %d proposals; target-only for %d steps",
+                req.uid, 100.0 * rate, measured, fallback.cooldown_steps,
+            )
+
+    def adapt_speculative_batch(self, batch: Batch) -> None:
+        """Compact one prepared DSpark block to the paper-selected prefix width.
+
+        Allocation deliberately remains at gamma until acceptance, so abandoned
+        page/window slots are still returned by ``release_speculative_tail``.  Only
+        the target's input views and metadata shrink before graph replay.
+        """
+        manager = self._adaptive_verification
+        if manager is None:
+            return
+        if len(batch.reqs) != 1 or batch.padded_size != 1:
+            raise RuntimeError(
+                "adaptive DSpark compaction currently requires one unpadded request"
+            )
+        confidence = batch.draft_confidence
+        if confidence is None:
+            raise RuntimeError("adaptive DSpark received no confidence probabilities")
+
+        max_width = int(batch.spec_block)
+        if max_width != manager.block_size:
+            raise RuntimeError(
+                f"DSpark prepared width {max_width}, expected checkpoint gamma "
+                f"{manager.block_size}"
+            )
+        req = batch.reqs[0]
+        width = manager.record_and_choose(confidence, req.uid)
+        if os.environ.get("FREETOKEN_GLM_MTP_RANK_CHECK", "0") == "1" and get_tp_info().size > 1:
+            gathered = [None] * get_tp_info().size
+            torch.distributed.all_gather_object(gathered, (req.cached_len, width))
+            if any(g != gathered[0] for g in gathered):
+                raise RuntimeError(f"TP ranks chose different verify widths: {gathered}")
+        if width == max_width:
+            return
+        if not 0 <= width < max_width:
+            raise RuntimeError(f"adaptive DSpark selected invalid width {width}")
+
+        base = req.input_ids.numel() - max_width
+        span = width + 1
+        if getattr(batch.attn_metadata, "segments", None) is None and not (
+            self.graph_runner.can_use_spec_cuda_graph_span(batch, span)
+        ):
+            # Segment-free backends (GLM) restage their verify metadata from the trimmed
+            # rows at graph replay; without that graph there is no metadata to shrink.
+            return
+        req.input_ids = req._ids_buf[: base + width]
+        batch.input_ids = batch.input_ids[:span]
+        batch.positions = batch.positions[:span]
+        if batch.out_loc is not None:
+            batch.out_loc = batch.out_loc[:span]
+        if batch.draft_tokens is None or batch.draft_probs is None:
+            raise RuntimeError("adaptive DSpark cannot compact a missing draft")
+        batch.draft_tokens = batch.draft_tokens[:width]
+        batch.draft_probs = batch.draft_probs[:width]
+        batch.draft_confidence = confidence[:width]
+        segments = getattr(batch.attn_metadata, "segments", None)
+        if segments is not None:
+            if len(segments) != 1:
+                raise RuntimeError("adaptive DSpark needs one target metadata segment")
+            _off, _old_n, table_idx, start_pos = segments[0]
+            batch.attn_metadata.segments = [(0, span, table_idx, start_pos)]
+        batch.spec_block = width
+
+    def _record_adaptive_draft_cost(self, batch: Batch) -> None:
+        """Publish rank-0's real drafter time to the shared five-sample profile."""
+        manager = self._adaptive_verification
+        if manager is None or not manager.needs_draft_profile:
+            return
+        start = getattr(batch, "_spec_draft_start", None)
+        end = getattr(batch, "_spec_draft_end", None)
+        if start is None or end is None:
+            raise RuntimeError("adaptive DSpark draft timing events are missing")
+        tp = get_tp_info()
+        cost = start.elapsed_time(end) if tp.is_primary() else 0.0
+        if tp.size > 1:
+            shared = torch.tensor([cost], dtype=torch.float64)
+            torch.distributed.broadcast(shared, src=0, group=self.tp_cpu_group)
+            cost = float(shared.item())
+        manager.record_draft_cost(cost)
+
+    def _finish_speculative(
+        self, batch: Batch, logits: torch.Tensor, args: BatchSamplingArgs, target_features
+    ) -> ForwardOutput:
+        """Keep the prefix of each block the target agrees with, and collapse the rest.
+
+        The verify pass scored every drafted position, so ``logits[j]`` is the target's
+        own prediction for the token after position j. Acceptance is a PREFIX: scan in
+        order, stop at the first disagreement, and take the target's token there. That
+        is what makes speculation invisible in the output -- the emitted sequence is
+        exactly what the target alone would have produced.
+
+        Each request keeps a different amount, so the state is fixed up per request:
+        ``input_ids`` truncates to the accepted prefix, the bonus token is appended, and
+        ``cached_len`` / ``device_len`` move to match the KV the verify actually wrote.
+        """
+        from freetoken.models.deepseek_v4.dspark import (
+            accepted_prefix,
+            rejection_accept_device,
+            sampling_probs,
+        )
+
+        k = batch.spec_block
+        # Acceptance reads one logits row per position of every block. Getting fewer
+        # means the verify scored only each request's LAST token -- the default for a
+        # prefill -- and the failure would otherwise surface as an opaque IndexError
+        # inside the sampler, several frames from the cause.
+        expected = (1 + k) * len(batch.reqs)
+        if logits.shape[0] != expected:
+            raise RuntimeError(
+                f"speculative verify produced {logits.shape[0]} logits rows, expected "
+                f"{expected} ({1 + k} per request x {len(batch.reqs)}). The forward must "
+                "pass logit_indices covering every drafted position."
+            )
+        any_sampled = any(not req.sampling_params.is_greedy for req in batch.reqs)
+        any_greedy = any(req.sampling_params.is_greedy for req in batch.reqs)
+        # Not self.sampler: a speculative batch has 1+k rows per request while the
+        # sampling args are sized per request. Greedy verification needs target argmax
+        # ids. Probabilistic rejection consumes p directly; reducing and copying argmax
+        # before its p/q test inserted an otherwise unused synchronization every cycle.
+        target_cpu = (
+            logits.argmax(dim=-1).to(torch.int32).to("cpu", non_blocking=False)
+            if any_greedy
+            else None
+        )
+        if any_sampled and batch.draft_probs is None:
+            raise RuntimeError("sampled DSpark verification is missing draft probabilities")
+        confidence = batch.draft_confidence
+        proposed_gpu = batch.draft_tokens
+        if proposed_gpu is None or proposed_gpu.numel() != k * len(batch.reqs):
+            raise RuntimeError(
+                "DSpark verify is missing the gamma proposals produced by its sequential stage"
+            )
+        # Greedy acceptance consumes proposal ids immediately. Sampled acceptance keeps
+        # them on device until rejection has queued directly behind target verification.
+        proposed_cpu = (
+            proposed_gpu.to("cpu", non_blocking=False).to(torch.int32)
+            if any_greedy
+            else None
+        )
+        draft_cost_recorded = False
+        if any_greedy:
+            # The blocking id copies prove the draft events have completed.
+            self._record_adaptive_draft_cost(batch)
+            draft_cost_recorded = True
+
+        emitted: list[torch.Tensor] = []
+        release_tail = getattr(batch, "release_tail", None)
+        selected_rows: list[int] = []
+        accepted_counts: list[int] = []
+        off = 0
+        for i, req in enumerate(batch.reqs):
+            sp = req.sampling_params
+            greedy = sp.is_greedy
+            span = 1 + k                       # this request's rows in the flat batch
+            # Where the block begins IN THE BUFFER. Not device_len - k: device_len runs
+            # one ahead of the buffer during decode (see the write-back above), so that
+            # form silently yielded k-1 proposals -- a short slice, not an error.
+            start = req.input_ids.numel() - k
+            # Fixed-width verification is the paper/vLLM fallback when the profiled
+            # hardware-aware scheduler is disabled.  A static per-token threshold is
+            # deliberately not used: DSpark section 3.2 schedules a GLOBAL token budget
+            # from cumulative survival probabilities and the measured draft/verify cost
+            # curves.  Until that manager is ported, verify the full gamma without
+            # claiming that the confidence head is itself a threshold rule.
+            width = k
+            # A block emits n_acc accepted tokens PLUS the bonus token, so it can carry
+            # up to width+1 past `start`. Nothing upstream clamps that to the request's
+            # output budget: a block that starts with 2 tokens left would write 6, run
+            # off the end of _ids_buf, and leave device_len past max_device_len -- where
+            # remain_len goes negative, can_decode never turns False, and the request
+            # decodes forever instead of finishing on "length".
+            budget = req.max_device_len - start - 1
+            width = max(0, min(width, budget))
+            if greedy:
+                assert proposed_cpu is not None and target_cpu is not None
+                proposed = proposed_cpu[i * k:(i + 1) * k]
+                n_acc, bonus = accepted_prefix(
+                    proposed[:width], target_cpu[off:off + width + 1]
+                )
+            else:
+                # Sampled: accept with probability min(1, p(x)/q(x)) and resample from
+                # the residual on rejection, so the emitted token stays exactly
+                # p-distributed. An argmax comparison here would bias towards the mode.
+                p_req = sampling_probs(
+                    logits[off:off + width + 1],
+                    sp.temperature,
+                    sp.top_p,
+                    sp.top_k,
+                )
+                assert batch.draft_probs is not None
+                n_acc, bonus = rejection_accept_device(
+                    proposed_gpu[i * k:i * k + width],
+                    batch.draft_probs[i * k:i * k + width],
+                    p_req,
+                )
+                if not draft_cost_recorded:
+                    # The rejection sampler's one small D2H result proves the draft
+                    # timing events have completed; do not add another synchronization.
+                    self._record_adaptive_draft_cost(batch)
+                    draft_cost_recorded = True
+                proposed = proposed_gpu[i * k:(i + 1) * k].to(
+                    "cpu", non_blocking=False
+                ).to(torch.int32)
+            # Snapshot before req._ids_buf is rewritten below. Without it, debug logs
+            # display post-mutation tokens and invent proposal/target agreements.
+            proposed_snapshot = proposed.clone() if _SPEC_DEBUG else None
+            if proposed.numel() != k:
+                raise RuntimeError(
+                    f"block has {proposed.numel()} proposals, expected {k}; the "
+                    "request's buffer and the batch's block width disagree"
+                )
+            keep = start + n_acc
+            req.input_ids = req._ids_buf[:start]
+            if n_acc:
+                req.append_host(proposed[:n_acc].to(req.input_ids.dtype))
+            req.append_host(torch.tensor([bonus], dtype=req.input_ids.dtype))
+            # Hand back the pages and SWA slots of the positions this block did not
+            # keep, BEFORE device_len drops past them. allocate_paged sized itself from
+            # the full block width, and nothing else walks a range above the request's
+            # current length -- so what is not released here is leaked until the next
+            # idle integrity check fails, far from the cause.
+            if release_tail is not None:
+                release_tail(req, keep)
+            req.cached_len, req.device_len = keep, keep + 1
+            emitted.append(
+                torch.cat([proposed[:n_acc], torch.tensor([bonus], dtype=torch.int32)])
+            )
+            if _SPEC_DEBUG and self._spec_debug_left > 0:
+                self._spec_debug_left -= 1
+                # One block's whole token flow, in the order acceptance sees it. Reading
+                # this beats reasoning about the indices: the greedy output showed every
+                # word duplicated ("are are", "first first"), which is an emission fault,
+                # and only the actual tokens say where.
+                logger.info_rank0(
+                    "spec block: greedy=%s temp=%s topp=%s conf=%s "
+                    "committed=%s proposed=%s target=%s width=%d n_acc=%d bonus=%s "
+                    "emitted=%s",
+                    greedy, sp.temperature, sp.top_p,
+                    None if confidence is None else
+                    [round(float(c), 3) for c in confidence[i * k:(i + 1) * k]],
+                    int(req._ids_buf[start - 1]) if start > 0 else None,
+                    proposed_snapshot[:width].tolist(),
+                    None if target_cpu is None else
+                    target_cpu[off:off + width + 1].tolist(),
+                    width, n_acc, bonus,
+                    emitted[-1].tolist() if emitted else None,
+                )
+            self._spec_accepted += n_acc
+            self._spec_drafted += width
+            self._record_dspark_acceptance(req, n_acc, width)
+            selected_rows.append(off + n_acc)
+            accepted_counts.append(n_acc)
+            off += span
+
+        commit = getattr(self.model, "commit_speculative", None)
+        if commit is not None:
+            # The model rolls its own per-token state back to the accepted prefix (GLM:
+            # KDA recurrent/conv state, indexer tail rings) and catches its drafter up.
+            with self.ctx.forward_batch(batch):
+                commit(batch, accepted_counts, emitted, target_features)
+        else:
+            # Select the target's saved compressor state after anchor + accepted prefix.
+            # Later rejected rows may share its 128-token page and overwrite the live ring.
+            self._restore_speculative_carry(batch, selected_rows)
+            committed_features = self._trim_dspark_target_features(
+                target_features, batch, accepted_counts
+            )
+            self._commit_dspark_target_features(committed_features)
+
+        # The reply path reads one token per request; hand it the LAST emitted token and
+        # let the scheduler read the rest off req.input_ids, which already holds them.
+        last = torch.tensor([int(e[-1]) for e in emitted], dtype=torch.int32)
+        batch.spec_emitted = emitted
+        gpu = last.to(self.device, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record(self.stream)
+        return ForwardOutput(gpu, last, done)
+
+    def _restore_speculative_carry(self, batch: Batch, selected_rows: list[int]) -> None:
+        """Commit the per-token partial state selected by DSpark acceptance."""
+        journal = batch.spec_carry_states
+        if not journal:
+            raise RuntimeError("a DSpark target verify produced no compressor partial states")
+        device_rows = torch.tensor(selected_rows, dtype=torch.long, device=self.device)
+        md = batch.attn_metadata
+        table_rows = torch.tensor(
+            [md.segments[i][2] for i in range(len(selected_rows))],
+            dtype=torch.long,
+            device=self.device,
+        )
+        positions = batch.positions.index_select(0, device_rows).long()
+        slots = self.attn_backend.window_slots_at(table_rows, positions)
+        for (layer_id, tier, ring_size), pieces in journal.items():
+            if len(pieces) != batch.input_ids.numel():
+                raise RuntimeError(
+                    f"DSpark partial-state journal for layer {layer_id}/{tier} has "
+                    f"{len(pieces)} rows, expected {batch.input_ids.numel()}"
+                )
+            states = torch.cat(pieces, dim=0).index_select(0, device_rows)
+            self.attn_backend.write_carry_blocks(
+                layer_id, tier, slots, ring_size, states
+            )
+
+    def _trim_dspark_target_features(self, features, batch: Batch, accepted: list[int]):
+        """Keep target features through each request's accepted predecessor row."""
+        if features is None:
+            raise RuntimeError("a DSpark target verify returned no target features")
+        from freetoken.models.deepseek_v4.model import DSparkTargetFeatures
+
+        segments = batch.attn_metadata.segments
+        if segments is None or len(segments) != len(accepted):
+            raise RuntimeError(
+                "DSpark feature trimming needs one target segment per accepted count"
+            )
+        indices = []
+        for (off, _n, _ti, _start), n_acc in zip(segments, accepted, strict=True):
+            indices.append(
+                torch.arange(off, off + n_acc + 1, dtype=torch.long, device=self.device)
+            )
+        idx = torch.cat(indices)
+        if features.hidden.shape[0] != batch.input_ids.numel():
+            raise RuntimeError(
+                f"DSpark target returned {features.hidden.shape[0]} feature rows for "
+                f"{batch.input_ids.numel()} verify inputs"
+            )
+        return DSparkTargetFeatures(
+            features.hidden.index_select(0, idx),
+            features.positions.index_select(0, idx),
+            features.table_rows.index_select(0, idx),
+        )
+
+    def _real_dspark_target_features(self, features, batch: Batch):
+        """Drop CUDA-graph padding rows before context KV is committed."""
+        if features is None or batch.is_prefill or features.hidden.shape[0] == batch.size:
+            return features
+        from freetoken.models.deepseek_v4.model import DSparkTargetFeatures
+
+        if features.hidden.shape[0] < batch.size:
+            raise RuntimeError(
+                f"target produced {features.hidden.shape[0]} feature rows for "
+                f"{batch.size} real decode requests"
+            )
+        idx = torch.arange(batch.size, dtype=torch.long, device=self.device)
+        return DSparkTargetFeatures(
+            features.hidden.index_select(0, idx),
+            features.positions.index_select(0, idx),
+            features.table_rows.index_select(0, idx),
+        )
+
+    def _commit_dspark_target_features(self, features) -> None:
+        """Precompute draft context KV as soon as target rows become committed.
+
+        vLLM performs this precompute immediately before its next proposal.  FreeToken
+        cannot safely retain one model-global bundle across unrelated prefill/decode
+        batches (or across several captured batch sizes), so it performs the same write
+        once the target rows are known to be valid.  The next proposal observes the
+        identical draft-layer KV without stale cross-request ownership.
+        """
+        if features is None:
+            return
+        catch_up = getattr(self.model, "catch_up_draft_context", None)
+        if catch_up is not None:
+            catch_up(features)
+
+    def draft_into_batch(self, batch: Batch) -> torch.Tensor | None:
+        """Fill a speculative batch's placeholder positions with the drafter's proposal.
+
+        Called on a batch the scheduler has already prepared and extended: its segments
+        cover ``1 + k`` positions per request, ``allocate_paged`` has given every layer
+        -- target and draft alike -- slots at those positions, and the token ids past the
+        first are the checkpoint's noise placeholder.
+
+        The draft runs first and writes the DRAFT layers' KV; the verify forward that
+        follows runs over the same positions and writes the TARGET layers' KV. The two
+        never collide, because the draft layers' ids continue past the target's.
+
+        Returns the confidence per position, or None when the model cannot draft yet.
+        """
+        drafter = getattr(self.model, "draft", None)
+        if drafter is None:
+            return None
+        measure_draft = (
+            self._adaptive_verification is not None
+            and self._adaptive_verification.needs_draft_profile
+        ) or (_SPEC_TIMING and self._spec_timing_left > 0)
+        if measure_draft:
+            batch._spec_wall_start = time.perf_counter()
+            batch._spec_draft_start = torch.cuda.Event(enable_timing=True)
+            batch._spec_draft_end = torch.cuda.Event(enable_timing=True)
+            batch._spec_draft_start.record(self.stream)
+        with self.ctx.forward_batch(batch):
+            out = drafter(
+                [req.sampling_params for req in batch.reqs],
+            )
+        if measure_draft:
+            batch._spec_draft_end.record(self.stream)
+        if out is None:
+            raise RuntimeError("DSpark was scheduled without a loaded drafter")
+        proposed, q, confidence = out
+        k = batch.spec_block
+        span = 1 + k
+        if proposed.numel() != k * len(batch.reqs):
+            raise RuntimeError(
+                f"DSpark proposed {proposed.numel()} tokens, expected "
+                f"{k} x {len(batch.reqs)}"
+            )
+        for i in range(len(batch.reqs)):
+            batch.input_ids[i * span + 1:(i + 1) * span].copy_(
+                proposed[i * k:(i + 1) * k].to(batch.input_ids.dtype)
+            )
+        batch.draft_tokens = proposed
+        batch.draft_probs = q
+        batch.spec_carry_states = {}
+        return confidence
 
     def _prepare_verify_batch(self, batch: Batch) -> None:
         batch.features = self.spec.feature_sink(batch)
@@ -1549,6 +2311,12 @@ class Engine:
         """Commit each verified request's first ``counts`` tokens (row i of ``out`` is reqs[i]) to the target's per-request state."""
         if self.linear_state_pool is not None and self.linear_state_pool.verify_scratch is not None:
             self.linear_state_pool.commit_verify([gdn_slot(r) for r in reqs], counts)
+        # attention backends that keep per-request state outside the paged KV (the kpool tail rings)
+        backends = {id(b): b for b in (self.attn_backend, getattr(self.attn_backend, "prefill_backend", None), getattr(self.attn_backend, "decode_backend", None)) if b is not None}
+        for backend in backends.values():
+            commit = getattr(backend, "commit_verify", None)
+            if commit is not None:
+                commit(reqs, counts)
         for req, n, tokens in zip(reqs, counts, out):
             if req.output_token_counts is not None:
                 req.output_token_counts.scatter_add_(0, tokens[:n], req.output_token_counts.new_ones(n))
@@ -1573,6 +2341,8 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        if batch.speculative:
+            return self._forward_dspark_verify(batch, args)
         if batch.is_prefill:
             batch.prefill_started = next(self.prefill_started_events)
             batch.prefill_started.record(self.stream)
@@ -1581,13 +2351,21 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
+        use_graph = self.graph_runner.can_use_cuda_graph(batch)
         logits = self.forward_logits(batch)
+        target_features = self._dspark_target_features(batch, use_graph)
+        commit_target = getattr(self.model, "commit_target_forward", None)
+        if commit_target is None:
+            self._commit_dspark_target_features(self._real_dspark_target_features(target_features, batch))
 
         for req in batch.reqs:
             req.complete_one()
 
         batch_logits = logits[: batch.size]
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        if commit_target is not None:
+            with self.ctx.forward_batch(batch):
+                commit_target(batch, target_features, next_tokens_gpu)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event(enable_timing=batch.is_prefill)
         copy_done_event.record(self.stream)
@@ -1595,6 +2373,79 @@ class Engine:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+
+    def _dspark_target_features(self, batch: Batch, use_graph: bool):
+        """The DSV4 dSpark drafter's target features from the forward that just ran, else None."""
+        if use_graph:
+            get = getattr(self.graph_runner, "dspark_target_features", None)
+            return get(batch) if get is not None else None
+        get = getattr(self.model, "dspark_target_features", None)
+        return get() if get is not None else None
+
+    def _forward_dspark_verify(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+        """One DSV4 dSpark target verify over a drafted block, then prefix acceptance."""
+        target_features = None
+        timing = bool(_SPEC_TIMING and self._spec_timing_left > 0)
+        profiling = bool(_SPEC_PROFILE and self._spec_profile_left > 0)
+        if timing:
+            target_start = torch.cuda.Event(enable_timing=True)
+            target_end = torch.cuda.Event(enable_timing=True)
+            target_start.record(self.stream)
+        profile_ctx = (
+            torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ],
+                record_shapes=True,
+            )
+            if profiling else nullcontext()
+        )
+        with profile_ctx as prof:
+            if self.graph_runner.can_use_spec_cuda_graph(batch):
+                with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, True):
+                    logits = self.graph_runner.replay_spec(batch)
+                target_features = self.graph_runner.dspark_spec_target_features(batch)
+            else:
+                use_graph = self.graph_runner.can_use_cuda_graph(batch)
+                logits = self.forward_logits(batch)
+                target_features = self._dspark_target_features(batch, use_graph)
+        if profiling:
+            torch.cuda.synchronize(self.device)
+            assert prof is not None
+            logger.info(
+                "speculative verify profile (by CUDA time):\n%s",
+                prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=30),
+            )
+            logger.info(
+                "speculative verify profile (by CPU time):\n%s",
+                prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=30),
+            )
+            self._spec_profile_left -= 1
+        if timing:
+            target_end.record(self.stream)
+        if self.cpu_moe_executor is not None:
+            self.cpu_moe_executor.raise_if_unhealthy()
+
+        finish_wall_start = time.perf_counter()
+        output = self._finish_speculative(batch, logits, args, target_features)
+        if timing:
+            cycle_end = torch.cuda.Event(enable_timing=True)
+            cycle_end.record(self.stream)
+            cycle_end.synchronize()
+            draft_start = batch._spec_draft_start
+            draft_end = batch._spec_draft_end
+            logger.info_rank0(
+                "spec timing: draft_cuda=%.2fms target_cuda=%.2fms "
+                "post_cuda=%.2fms finish_wall=%.2fms cycle_wall=%.2fms",
+                draft_start.elapsed_time(draft_end),
+                target_start.elapsed_time(target_end),
+                target_end.elapsed_time(cycle_end),
+                (time.perf_counter() - finish_wall_start) * 1000,
+                (time.perf_counter() - batch._spec_wall_start) * 1000,
+            )
+            self._spec_timing_left -= 1
+        return output
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:
@@ -1658,6 +2509,10 @@ class Engine:
         )
 
     def shutdown(self) -> None:
+        # Nano's section graphs retain NCCL collectives even with the generic
+        # graph runner disabled. Release them before closing the communicator.
+        if getattr(self.config.model_config, "model_type", None) == "nemochonk":
+            self.model.reset_verify_graphs()
         self.graph_runner.destroy_cuda_graphs()
         destroy_parallel_state()
         torch.distributed.destroy_process_group()
@@ -1775,8 +2630,8 @@ def _adjust_dsv41_config(config: EngineConfig, override) -> None:
 def _adjust_dsv4_config(config: EngineConfig, override) -> None:
     """DSV4 engine-config reconciliation at config-resolution time (before the pool exists).
     Syncs the resolved runtime config into the opaque ``dsv4_args`` payload, sets
-    page_size to the window page P, forces single-chunk prefill, and clamps cuda_graph_bs/max_bs to
-    the DSV4 decode batch size.
+    page_size to the window page P, and clamps cuda_graph_bs/max_bs to the DSV4
+    decode batch size.
     """
     model_config = config.model_config
     if (dtype := getattr(config, "dtype", None)) is not None and dtype != torch.bfloat16:
@@ -1785,6 +2640,31 @@ def _adjust_dsv4_config(config: EngineConfig, override) -> None:
         override("kv_cache_dtype", FP8_DS_MLA.name)
     model_config.dsv4_args.max_seq_len = config.max_seq_len
     model_config.dsv4_args.max_batch_size = config.max_running_req + 1  # +1 dummy
+    # dSpark is opt-in: the drafter's routed experts enlarge both the host expert banks
+    # and the GPU slot cache, so a run that will not speculate must not pay for them.
+    if getattr(config, "speculative_dspark", False):
+        if not model_config.dsv4_args.has_dspark:
+            raise ValueError(
+                "--speculative-dspark: this checkpoint ships no dSpark drafter "
+                "(needs mtp.* weights with dspark_block_size > 1 in inference/config.json)"
+            )
+        from freetoken.models.deepseek_v4.args import set_dspark_enabled
+
+        model_config.dsv4_args.dspark_enabled = True
+        set_dspark_enabled(True)  # so the weight reader builds the same model
+        # parse_config already ran, before the flag existed, so its extra_moe_layers is
+        # still 0. The expert banks would then build n_layers + n_draft entries while
+        # the offload cache was sized for n_layers, and the two assert against each
+        # other AFTER the full expert load -- five minutes to learn it.
+        # frozen dataclass -- same in-place idiom the offload-cache sizing uses below.
+        object.__setattr__(
+            model_config, "extra_moe_layers", model_config.dsv4_args.n_draft_layers
+        )
+        logger.info_rank0(
+            f"dSpark drafter enabled: {model_config.dsv4_args.n_draft_layers} draft layers, "
+            f"block size {model_config.dsv4_args.dspark_block_size}, "
+            f"target layers {model_config.dsv4_args.dspark_target_layer_ids}"
+        )
     # config.swa_full_tokens_ratio is the DSV4 window/full ratio directly (default sizing);
     # a runtime rebuild pins an absolute window via swa_num_pages_override instead.
     # DSV4's KV page IS the P-token window page (window == radix reuse granularity == lcm of
@@ -1796,12 +2676,12 @@ def _adjust_dsv4_config(config: EngineConfig, override) -> None:
     # 'naive' stays naive with the pool's swa currency riding swa_paged.
     if getattr(config, "cache_type", "radix") != "naive":
         override("cache_type", "swa_radix")
-    # 'radix' (SWARadixCache on the full-loc currency, carry-aware re-prefill) is the default and is
-    # honored, as is an explicit 'naive'. Don't let max_extend_tokens force a second chunk within
-    # one prompt (the pool's prefill_chunk_budget still chunks prompts larger than the window
-    # pool); prefill batches ragged (bs>=1), each segment resuming from its own cached_len.
-    if getattr(config, "max_extend_tokens", 0) < config.max_seq_len:
-        override("max_extend_tokens", config.max_seq_len)
+    # Honor --max-prefill-length. DSV4's compressor carry and dSpark context
+    # catch-up both support continuation chunks; overriding the user's limit to
+    # max_seq_len made a long prompt materialize the full mHC activation at once.
+    # On memory-tight deployments that turns one oversized client history into a
+    # process-fatal prefill OOM. The pool's prefill_chunk_budget remains a second,
+    # capacity-derived upper bound in Scheduler.
 
     # DSV4 decode batches at most max_running_req rows; its full-loc snapshot is sized to that,
     # so a graph bs above it would exceed the backend's captured snapshot rows. Clamp any
@@ -1993,6 +2873,7 @@ _DENSE_MOE_SETTINGS = {
     "moe_hybrid_max_fetch": -1,
     "moe_locked_fetch": -1.0,
     "moe_locked_max_fetch": 8,
+    "moe_hybrid_fetch_fraction": None,
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
     "expert_load": "auto",
@@ -2074,7 +2955,15 @@ def _validate_parallel(config: EngineConfig, tp: ParallelGroup) -> bool:
     """Run the family's early parallel validator for --tp > 1; returns True when it opts into ShardSpec + split experts."""
     if tp.size == 1:
         return False
-    from freetoken.models.register import validate_parallel
+    from freetoken.models.register import get_model_spec, validate_parallel
+
+    # These loaders already slice local weights (including replicated KV heads)
+    # and expert banks. A second split through ShardSpec would corrupt their shapes.
+    spec = get_model_spec(config.model_config.architectures[0])
+    if spec.parse_config != "parse_gguf_config" and spec.module.rsplit(".", 1)[-1] in {
+        "deepseek_v4", "glm5_next", "qwen4_exp"
+    }:
+        return False
 
     return validate_parallel(
         config.model_config,
@@ -2153,6 +3042,28 @@ def _adjust_config(config: EngineConfig):
                 f"{getattr(model_config, 'model_type', 'model')} is a dense model (no routed "
                 f"experts); ignoring MoE settings: {', '.join(dropped)}"
             )
+
+    if getattr(model_config, "model_type", None) == "nemochonk":
+        # GDP and index keys follow one live request. A prefix hit would need matching state snapshots.
+        if config.dtype != torch.bfloat16 or config.kv_format.quantized:
+            raise ValueError("NemoChonk requires BF16 weights and KV")
+        if config.max_seq_len > model_config.rotary_config.max_position:
+            raise ValueError("NemoChonk exceeds the supported context including speculative slots")
+        object.__setattr__(model_config, "context_slots", config.max_seq_len)
+        if config.speculative_algorithm not in (None, "mtp") or config.moe_cpu_layers or config.moe_strategy not in ("auto", "offload", "fused"):
+            raise ValueError("NemoChonk supports GPU decode with MXFP4 experts and optional MTP")
+        if config.tp_info.size > 1:
+            if config.moe_strategy == "fused":
+                raise ValueError("NemoChonk tensor parallelism requires offloaded experts")
+            override("moe_strategy", "offload")
+            override("moe_host_pool", "numa")
+        elif config.moe_strategy == "auto":
+            override("moe_strategy", "offload")
+        if config.moe_strategy == "offload" and not (config.moe_cache_size or config.moe_cache_mem or config.moe_cache_rate):
+            override("moe_cache_auto", True)
+        override("cache_type", "naive")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
 
     if single_stream_only:
         # The model runs one sequence at a time: it collapses the batch to one row and the

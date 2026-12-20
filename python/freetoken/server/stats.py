@@ -37,6 +37,11 @@ class StatsTracker:
         self.swa_used_tokens = 0
         self.swa_total_tokens = 0
         self.vram_bytes = 0
+        # speculative decoding totals (the scheduler's running sums, last-known like kv)
+        self.spec_blocks_total = 0
+        self.spec_draft_tokens_total = 0
+        self.spec_accepted_tokens_total = 0
+        self.spec_accepted_per_position_total: list[int] = []
 
     @property
     def active(self) -> int:
@@ -74,6 +79,12 @@ class StatsTracker:
             self.swa_total_tokens = reply.swa_total_tokens
         if getattr(reply, "gpu_mem_bytes", 0) > 0:
             self.vram_bytes = reply.gpu_mem_bytes
+        # Tokenizer workers can deliver older snapshots after a newer one.
+        if getattr(reply, "spec_blocks_total", 0) > self.spec_blocks_total:
+            self.spec_blocks_total = reply.spec_blocks_total
+            self.spec_draft_tokens_total = reply.spec_draft_tokens_total
+            self.spec_accepted_tokens_total = reply.spec_accepted_tokens_total
+            self.spec_accepted_per_position_total = list(reply.spec_accepted_per_position_total or [])
         if getattr(reply, "finished", False):
             uid = getattr(reply, "uid", None)
             if uid in self._inflight:
@@ -112,7 +123,7 @@ def derive_model_card(config: Any) -> dict:
         attn = "mha"
     return {
         "id": config.served_model_name,
-        "ctx": config.max_seq_len,
+        "ctx": getattr(config, "advertised_context", config.max_seq_len),
         "attn": attn,
         "moe": bool(getattr(mc, "is_moe", False)),
         "input_modalities": ["text", *sorted(config.served_modalities)],
@@ -124,6 +135,20 @@ def _swa_page_size(config: Any) -> int:
 
     spec = window_pool_spec(config)
     return spec.page_size if spec is not None else 1
+
+
+def _speculative_doc(tr: "StatsTracker") -> dict | None:
+    """Speculative-decoding totals since the engine started, None before any verify block ran.
+    Same shape every FreeToken card serves: accepted / drafted tokens, verify blocks (one per
+    request per verify step) and, per draft position i, the blocks that kept draft i."""
+    if tr.spec_blocks_total <= 0:
+        return None
+    return {
+        "accepted_tokens": tr.spec_accepted_tokens_total,
+        "drafted_tokens": tr.spec_draft_tokens_total,
+        "blocks": tr.spec_blocks_total,
+        "accepted_per_position": list(tr.spec_accepted_per_position_total),
+    }
 
 
 def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
@@ -165,6 +190,8 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
             "decode_tps": round(tr.decode_tps(), 1),
             "prefill_tps": round(tr.prefill_tps(), 1),
         },
+        # cumulative since the engine started; None until a speculative block ran
+        "speculative": _speculative_doc(tr),
         "requests": {
             "active": tr.active,
             "completed": tr.completed,

@@ -9,8 +9,11 @@ import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
 
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
-# count). "recency" (default) fetches the experts most-recently active before this step
-# (LRU on the expert -> prioritizes recurring misses, lowering the steady miss rate);
+# count). "recency" (default) first fetches misses used by the most routes in THIS
+# batch, then the experts most-recently active before this step (LRU on the expert).
+# The route-count priority spends each paper-derived q* PCIe copy where it removes the
+# most repeated CPU GEMVs during a multi-row speculative verify; recency breaks ties and
+# preserves the steady-state hit-rate policy.
 # "lowest_id" fetches the smallest expert ids (the original, routing-blind heuristic).
 _HYBRID_FETCH_BY_RECENCY = (
     os.getenv("FREETOKEN_HYBRID_FETCH", "recency").strip().lower() != "lowest_id"
@@ -336,10 +339,11 @@ def _ensure_experts_hybrid_kernel(
     = the capped fetch count (copy_missing), ``num_missing_full`` = the pre-cap miss count
     (stats).
 
-    Which misses to fetch is the cap policy. ``BY_RECENCY`` (default) fetches the experts
-    most-recently active before this step (LRU on the expert, via ``expert_recency``),
-    breaking ties toward the lower expert id -- this prioritizes *recurring* misses for
-    caching, lowering the steady miss rate. Otherwise the lowest expert ids are fetched
+    Which misses to fetch is the cap policy. ``BY_RECENCY`` (default) first prioritizes
+    the experts used by the most routes in the current batch, so one PCIe copy removes
+    as many repeated CPU GEMVs as possible during a speculative verify. It then uses
+    most-recent activity (LRU on the expert, via ``expert_recency``), breaking final ties
+    toward the lower expert id. Otherwise the lowest expert ids are fetched
     (``missing_rank``), the original routing-blind heuristic.
 
     Victims are the least-used slots, ties to the lowest slot. Every usage is at most the
@@ -356,11 +360,12 @@ def _ensure_experts_hybrid_kernel(
     off_a = tl.arange(0, BLOCK_A)
     a_mask = off_a < num_active
     e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=0)
-    is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) > 0
+    route_count = tl.histogram(e_vec, BLOCK_E, mask=a_mask)
+    is_active = route_count > 0
     # FIXME: Remove once Triton 3.8 is unsupported. Its AMD backend folds histogram counts > 0 to false.
     # https://github.com/triton-lang/triton/pull/11246
     if torch.version.hip is not None and tl.constexpr(triton.__version__).startswith("3.8."):
-        is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) != 0
+        is_active = route_count != 0
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
@@ -393,14 +398,18 @@ def _ensure_experts_hybrid_kernel(
 
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:
-        # Fetch-selection priority: encode (recency desc, id asc) into one strictly-ordered
-        # score so argmax has no ties (rec deltas are multiples of num_experts; the id term
-        # spans only [0, num_experts), so it can only break exact-recency ties). Only the
+        # Fetch-selection priority: encode (current route count desc, recency desc, id asc)
+        # into one strictly-ordered score. Previous recency is <= step-1, so multiplying
+        # route_count by step+1 makes one additional current route dominate the full recency
+        # range; the id term spans only [0, num_experts), breaking exact ties only. Only the
         # fetch path reads it, so a nofetch step skips the 256-wide recency load.
         if BY_RECENCY:
             rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
             score = tl.where(
-                is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
+                is_missing,
+                (route_count.to(tl.int64) * (step + 1) + rec) * num_experts
+                + (num_experts - 1 - off_e),
+                -1152921504606846976,
             ).to(tl.int64)
         else:
             missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1

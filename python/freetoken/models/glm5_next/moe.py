@@ -15,7 +15,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
-from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
 
@@ -53,6 +52,7 @@ class Glm5NextSparseBlock(BaseOP):
             config.hidden_size,
             config.moe_intermediate_size * max(1, config.n_shared_experts),
             swiglu_limit=config.swiglu_limit,
+            tensor_parallel=True,
             quant_config=config.quant,
             prefix=f"{prefix}.shared_experts",
         )
@@ -74,9 +74,10 @@ class Glm5NextSparseBlock(BaseOP):
         hidden_states = hidden_states.view(-1, hidden_dim)
         topk_weights, topk_ids = self._route(hidden_states)
         # Routed kernels may overwrite hidden_states; shared experts need the original input.
-        shared = self.shared_experts.forward(hidden_states, reduce=False)
-        routed = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=False)
-        return get_parallel().tp.all_reduce(routed + shared).view(num_tokens, hidden_dim)
+        shared = self.shared_experts.forward(hidden_states)
+        out = self.experts.routed_forward(hidden_states, topk_weights, topk_ids)
+        out = out + shared
+        return out.view(num_tokens, hidden_dim)
 
 
 __all__ = ["Glm5NextSparseBlock"]

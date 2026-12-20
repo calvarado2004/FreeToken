@@ -99,6 +99,11 @@ class EngineConfig:
     # (layer, step) and sizes the staging (that many rows of the widest expert, per bank).
     moe_locked_fetch: float = -1.0
     moe_locked_max_fetch: int = 8
+    # Optional explicit form of the same split. None keeps the behavior above; a
+    # value in [0, 1] overrides both the cached auto profile and the fixed cap.
+    # This is useful when each TP rank owns fewer CPU workers than the machine-wide
+    # `ft bench bw` profile, or when multiple ranks contend on one NUMA node.
+    moe_hybrid_fetch_fraction: float | None = None
     # --moe-host-pool, where --tp > 1 splits the routed experts: "rank" keeps a host bank and a CPU pool per rank;
     # "numa" keeps one host bank per NUMA node (the slices of the node's GPUs, bound to the node and shared by them) and
     # one CPU pool there.
@@ -121,8 +126,29 @@ class EngineConfig:
     # ratio default above. A runtime cache rebuild sets this (num_swa_pages) to pin the window
     # regardless of the full anchor; the ratio is the startup default and the fallback.
     swa_num_pages_override: int | None = None
-    distributed_timeout: float = 60.0
+    # Collective timeout for the TP process group. The FIRST collective is the post-load
+    # free-memory all-reduce, and ranks reach it minutes apart on a large MoE checkpoint
+    # (each reads its own expert shards, at its own speed), so a short timeout kills the
+    # server during a healthy startup rather than protecting it. Sized for that load skew;
+    # lower it with --distributed-timeout if a hung rank should fail faster.
+    distributed_timeout: float = 1800.0
     use_dummy_weight: bool = False
+    # DeepSeek-V4 only: build the checkpoint's dSpark drafter for block speculative
+    # decoding. Reaches the model through dsv4_args.dspark_enabled (_adjust_dsv4_config).
+    speculative_dspark: bool = False
+    # GLM-5.3-Flash only: serve the checkpoint's MTP layer for speculative decoding.
+    speculative_mtp: bool = False
+    # Draft tokens per MTP verify: the MTP layer runs this many sequential steps per block.
+    speculative_mtp_steps: int = 3
+    # Narrower MTP blocks until the request emits </think> (reasoning accepts less); 0 = off.
+    speculative_mtp_thinking_steps: int = 0
+    # Experimental, request-local DSpark circuit breaker. 0 disables it. Once at least
+    # dspark_fallback_min_drafted proposals have been measured below this acceptance
+    # rate, use ordinary target decode for dspark_fallback_steps steps, then probe the
+    # drafter again. This is based on observed acceptance, not prompt classification.
+    dspark_fallback_acceptance: float = 0.0
+    dspark_fallback_min_drafted: int = 32
+    dspark_fallback_steps: int = 64
     use_pynccl: bool = True
     # speculative decoding
     speculative_algorithm: str | None = None
@@ -168,6 +194,10 @@ class EngineConfig:
             raise ValueError(f"online_quant {self.online_quant!r} has no online method; known: {known}")
         if isinstance(self.online_quant_modules, str):
             raise TypeError("online_quant_modules takes a tuple of module names or globs, not a string")
+        if self.speculative_mtp:
+            from freetoken.models.glm5_next.args import set_mtp_enabled
+
+            set_mtp_enabled(True)  # before model_config is first parsed in this process
         if self.moe_backend is None:
             return
         if self.moe_strategy != "auto":
@@ -224,7 +254,15 @@ class EngineConfig:
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
+        if getattr(self.model_config, "model_type", None) == "nemochonk":
+            return min(8192, self.model_config.rotary_config.table_positions)
         return self.model_config.rotary_config.table_positions
+
+    @property
+    def advertised_context(self) -> int:
+        if getattr(self.model_config, "model_type", None) == "nemochonk" and self.speculative_algorithm == "mtp":
+            return self.max_seq_len - (self.speculative_num_steps or 3)
+        return self.max_seq_len
 
     @property
     def max_forward_len(self) -> int:

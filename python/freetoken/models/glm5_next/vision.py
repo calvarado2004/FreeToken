@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, List
 
 import torch
 import torch.nn.functional as F
-from freetoken.distributed import SINGLE_GROUP
 from freetoken.layers import BaseOP, LayerNorm, LinearReplicated, OPList, RMSNorm
 from freetoken.models.weight_stream import BlockWeightStreamer
 
@@ -68,9 +67,7 @@ class Glm5NextVisionBlock(BaseOP):
         self.norm1 = RMSNorm(vc.hidden_size, eps=vc.rms_norm_eps)
         self.norm2 = RMSNorm(vc.hidden_size, eps=vc.rms_norm_eps)
         self.attn = Glm5NextVisionAttention(vc)
-        self.mlp = Glm5NextGatedMLP(
-            vc.hidden_size, vc.intermediate_size, vc.swiglu_limit, has_bias=vc.attention_bias, group=SINGLE_GROUP,
-        )
+        self.mlp = Glm5NextGatedMLP(vc.hidden_size, vc.intermediate_size, vc.swiglu_limit, has_bias=vc.attention_bias)
 
     def forward(self, x: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]) -> torch.Tensor:
         x = x + self.attn.forward(self.norm1.forward(x), cache, positions, lengths)
@@ -81,7 +78,7 @@ class Glm5NextVisionPatchMerger(Glm5NextGatedMLP):
     """proj -> LayerNorm -> GELU in front of the clamped-SwiGLU MLP; the checkpoint stores both halves under one module."""
 
     def __init__(self, vc: VisionConfig):
-        super().__init__(vc.out_hidden_size, vc.projection_intermediate_size, vc.swiglu_limit, group=SINGLE_GROUP)
+        super().__init__(vc.out_hidden_size, vc.projection_intermediate_size, vc.swiglu_limit)
         self.proj = LinearReplicated(vc.out_hidden_size, vc.out_hidden_size, has_bias=False)
         # the reference builds a torch LayerNorm with the default eps
         self.post_projection_norm = LayerNorm(vc.out_hidden_size, eps=1e-5)

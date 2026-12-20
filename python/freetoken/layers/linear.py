@@ -244,6 +244,6 @@ class LinearRowParallel(_LinearTPImpl):
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         """``reduce=False`` returns this rank's partial sum, for a caller that folds it into a later all-reduce."""
         y = self.quant_method.apply(self, x)
-        if reduce:
+        if reduce and getattr(self, "reduce_results", True):
             y = self._group.all_reduce(y)
         return y

@@ -220,7 +220,8 @@ class LinearStatePool:
 
     def attach_verify_scratch(self, max_bs: int, rows_per_req: int) -> None:
         """Build the scratch for verify batches of up to ``max_bs`` requests with ``rows_per_req`` rows each, and the verify handler of every slot state; build_fla_metadata hands the GDN scratch to the GDN layers."""
-        self.verify_scratch = LinearVerifyScratch(self, max_bs, rows_per_req)
+        scratch = KDAVerifyScratch if getattr(self._group, "variant", None) == "kda" else LinearVerifyScratch
+        self.verify_scratch = scratch(self, max_bs, rows_per_req)
         self._verify_handlers = {
             spec.name: spec.verify(spec, max_bs, rows_per_req, self._device, self._state_dtype(spec))
             for spec in self._slot_specs
@@ -289,6 +290,81 @@ class LinearVerifyScratch:
         gdn_state_replay(pool.recurrent_states, self.stash, meta)
         row_idx, slot_idx, count = meta.long()
         pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, count - 1]
+
+
+class KDAVerifyScratch(LinearVerifyScratch):
+    """The KDA form of the verify scratch: a KDA forget gate is per channel, not per head.
+
+    The verify writes each request's live recurrent state once, after its anchor row (row 0, always kept), and
+    stashes every row's post-conv k / v and raw gate / beta logits; ``commit`` replays rows ``1 .. count-1`` on top
+    of it with the decode kernel, one launch per layer for the whole batch. The conv window restore is GDN's.
+    """
+
+    def __init__(self, pool: LinearStatePool, max_bs: int, rows_per_req: int) -> None:
+        num_layers, _, hv, k_dim, v_dim = pool.recurrent_states.shape
+        _, _, conv_dim, km1 = pool.conv_states.shape
+        device, dtype = pool.recurrent_states.device, pool.conv_states.dtype
+        rows = (num_layers, max_bs * rows_per_req)
+        self.rows_per_req = rows_per_req
+        self.k = torch.zeros(*rows, hv, k_dim, dtype=dtype, device=device)
+        self.v = torch.zeros(*rows, hv, v_dim, dtype=dtype, device=device)
+        self.g = torch.zeros(*rows, hv * k_dim, dtype=dtype, device=device)
+        self.beta = torch.zeros(*rows, hv, dtype=dtype, device=device)
+        self.conv_window = torch.zeros((num_layers, max_bs, rows_per_req, conv_dim, km1), dtype=dtype, device=device)
+        # local layer index -> the KDA op, bound on its first verify (it owns A_log / dt_bias / lower_bound / scale)
+        self.layers: dict = {}
+
+    def input_stash(self, li: int) -> tuple:
+        raise NotImplementedError("KDA verify stashes through KDAVerifyScratch.stash_rows")
+
+    def stash_rows(self, li: int, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor) -> None:
+        """Park one layer's verify rows (request-major, ``rows_per_req`` each); fixed buffers, so graph-capturable."""
+        n = k.shape[0]
+        self.k[li, :n].copy_(k)
+        self.v[li, :n].copy_(v)
+        self.g[li, :n].copy_(g)
+        self.beta[li, :n].copy_(beta)
+
+    def commit(self, pool: LinearStatePool, slots: List[int], counts: List[int]) -> None:
+        if not slots:
+            return
+        device = pool.recurrent_states.device
+        span = self.rows_per_req
+        # conv: the window that ends at the last kept row (as GDN)
+        rows = list(range(len(slots)))
+        meta = torch.tensor([rows, slots, counts], dtype=torch.int64, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+        row_idx, slot_idx, count = meta
+        pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, count - 1]
+        # recurrence: the state already holds row 0; replay rows 1 .. count-1
+        seqs = [(i, slot, n - 1) for i, (slot, n) in enumerate(zip(slots, counts)) if n > 1]
+        if not seqs:
+            return
+        if not self.layers:
+            raise RuntimeError("a KDA verify committed before any KDA layer bound itself to the verify scratch")
+        width = max(n for _, _, n in seqs)
+        gather, cu, idx = [], [0], []
+        for i, slot, n in seqs:
+            gather.extend(i * span + 1 + j for j in range(n))
+            cu.append(cu[-1] + n)
+            line = [-1] * width
+            line[0] = slot
+            line[n - 1] = slot
+            idx.append(line)
+        pin = device.type == "cuda"
+        gather_t = torch.tensor(gather, dtype=torch.int64, pin_memory=pin).to(device, non_blocking=True)
+        cu_t = torch.tensor(cu, dtype=torch.int32, pin_memory=pin).to(device, non_blocking=True)
+        idx_t = torch.tensor(idx, dtype=torch.int32, pin_memory=pin).to(device, non_blocking=True)
+        total = len(gather)
+        for li, layer in self.layers.items():
+            k = self.k[li].index_select(0, gather_t)
+            hv, k_dim = k.shape[1], k.shape[2]
+            layer.replay(
+                k.unsqueeze(0),
+                self.v[li].index_select(0, gather_t).unsqueeze(0),
+                self.g[li].index_select(0, gather_t).view(1, total, hv, k_dim),
+                self.beta[li].index_select(0, gather_t).view(1, total, hv),
+                pool.recurrent_states[li], idx_t, cu_t,
+            )
 
 
 def linear_state_bytes_per_req(

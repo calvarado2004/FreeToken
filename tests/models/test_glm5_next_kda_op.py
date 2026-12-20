@@ -1,7 +1,7 @@
 """Glm5NextKDA op vs an eager reference (projection/conv/gate/norm wiring).
 
 The kernel math itself is validated in tests/kernels/test_kda.py; this test checks
-the OP-level wiring: the fused in_proj split (q|k|v|b|f_a|g_a), the merged q|k|v
+the OP-level wiring: the fused in_proj splits (q|k|v|b and f_a|g_a), the merged q|k|v
 depthwise causal conv (+silu) against the state pool, the low-rank f/g gates, the
 sigmoid-gated output RMSNorm, and prefill -> decode state continuity through
 ``LinearStatePool``.
@@ -57,7 +57,8 @@ def _make_op(seed=0):
     op = Glm5NextKDA(cfg, layer_id=0)
     torch.manual_seed(seed)
     dev, dt = "cuda", torch.bfloat16
-    op.in_proj.weight = torch.randn(3 * P + H + 2 * D, HIDDEN, device=dev, dtype=dt) * 0.05
+    op.in_proj.weight = torch.randn(3 * P + H, HIDDEN, device=dev, dtype=dt) * 0.05
+    op.in_proj_fg.weight = torch.randn(2 * D, HIDDEN, device=dev, dtype=dt) * 0.05
     op.f_b_proj.weight = torch.randn(P, D, device=dev, dtype=dt) * 0.05
     op.g_b_proj.weight = torch.randn(P, D, device=dev, dtype=dt) * 0.05
     op.conv1d.weight = torch.randn(3 * P, 1, KERNEL, device=dev, dtype=dt) * 0.2
@@ -98,8 +99,9 @@ def _reference_forward(op, x_seq, conv_ctx=None, h0=None):
     """Eager op reference for one sequence [T, HIDDEN] (fp32 where the kernels are
     fp32). Returns (out [T, HIDDEN], conv_tail [3P, KERNEL-1], state [H, D, D])."""
     T = x_seq.shape[0]
-    proj = x_seq.to(torch.bfloat16) @ op.in_proj.weight.T
-    conv_in, b, f_a, g_a = torch.split(proj, [3 * P, H, D, D], dim=-1)
+    x_bf = x_seq.to(torch.bfloat16)
+    conv_in, b = torch.split(x_bf @ op.in_proj.weight.T, [3 * P, H], dim=-1)
+    f_a, g_a = torch.split(x_bf @ op.in_proj_fg.weight.T, [D, D], dim=-1)
     g1 = (f_a @ op.f_b_proj.weight.T).float()
     g2 = g_a @ op.g_b_proj.weight.T
 
@@ -256,3 +258,65 @@ def test_chunked_prefill_continuation(monkeypatch):
     _assert_close(out1, ref_out[T0:], "chunk1 out")
     _assert_close(pool.recurrent_states[0, 1], ref_h, "final state")
     _assert_close(pool.conv_states[0, 1], ref_conv, "final conv state")
+
+
+@pytest.mark.parametrize("counts", [[1, 4], [5, 2], [3, 5]])
+def test_verify_then_commit_matches_decode(monkeypatch, counts):
+    """A speculative verify over anchor + drafts gives every row decode's output, and
+    committing the first c rows leaves the live conv + recurrent state exactly where c
+    decode steps leave it (KDAVerifyScratch replay), per request, with live slots that
+    differ from the verify rows."""
+    from freetoken.kvcache.linear_state_pool import KDAVerifyScratch
+
+    span, slots = 5, [3, 1]
+    bs = len(slots)
+    op = _make_op(seed=4)
+    torch.manual_seed(14)
+    prefix = torch.randn(bs, 9, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    rows = torch.randn(bs, span, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    slot_t = torch.tensor(slots, dtype=torch.int32, device="cuda")
+
+    def prefilled_pool():
+        pool = _make_pool()
+        cu = torch.tensor([0, 9, 18], dtype=torch.int32, device="cuda")
+        batch = SimpleNamespace(is_decode=False, fla_metadata=_fla(
+            cu, slot_t, torch.tensor([False, False], device="cuda"), slot_t.long()))
+        _patch_ctx(monkeypatch, pool, batch)
+        op.forward(prefix.reshape(-1, HIDDEN))
+        return pool
+
+    # reference: decode step by step, both requests per step
+    pool = prefilled_pool()
+    dec_out, per_step = [], []
+    for t in range(span):
+        batch = SimpleNamespace(is_decode=True, fla_metadata=_fla(
+            torch.arange(bs + 1, dtype=torch.int32, device="cuda"), slot_t))
+        _patch_ctx(monkeypatch, pool, batch)
+        dec_out.append(op.forward(rows[:, t].contiguous()))
+        per_step.append((pool.conv_states.clone(), pool.recurrent_states.clone()))
+    dec_out = torch.stack(dec_out, 1)  # [bs, span, HIDDEN]
+
+    # verify + commit
+    pool = prefilled_pool()
+    pool.attach_verify_scratch(max_bs=4, rows_per_req=span)
+    assert isinstance(pool.verify_scratch, KDAVerifyScratch)
+    fla = _fla(torch.arange(bs + 1, dtype=torch.int32, device="cuda") * span, slot_t)
+    fla.verify_scratch = pool.verify_scratch
+    batch = SimpleNamespace(is_decode=False, phase="verify", fla_metadata=fla)
+    _patch_ctx(monkeypatch, pool, batch)
+    out = op.forward(rows.reshape(-1, HIDDEN)).view(bs, span, HIDDEN)
+    for i in range(bs):
+        for t in range(span):
+            _assert_close(out[i, t], dec_out[i, t], f"req{i} row{t} out")
+
+    pool.commit_verify(slots, counts)
+    for i, (slot, c) in enumerate(zip(slots, counts)):
+        conv_ref, rec_ref = per_step[c - 1]
+        assert torch.equal(pool.conv_states[0, slot], conv_ref[0, slot]), f"req{i} conv after {c}"
+        # decode convolves with sgl_kernel and verify with triton: bf16 rounding of k / v differs by an ulp
+        _assert_close(pool.recurrent_states[0, slot], rec_ref[0, slot], f"req{i} state after {c}", atol=2e-2)
+        # ... and the tolerance still tells a row apart: the state one step either side is far off
+        live = pool.recurrent_states[0, slot].float()
+        for other in {c - 2, c} & set(range(span)):
+            off = (live - per_step[other][1][0, slot].float()).abs().max() / per_step[other][1][0, slot].float().abs().max()
+            assert off > 5e-2, f"req{i}: state after {c} is within {off:.4f} of the state after {other + 1}"

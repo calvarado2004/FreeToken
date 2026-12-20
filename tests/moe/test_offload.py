@@ -879,7 +879,9 @@ def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, m
         p_usage[slot_for_id[layer, e]] = step
         taken[slot_for_id[layer, e]] = True
     if by_recency:
-        ordered = sorted(missing, key=lambda e: (-int(recency[layer, e]), e))
+        # misses shared by more of this batch's routes first: one copy removes that many CPU GEMVs
+        routes = {e: int((ids == e).sum()) for e in missing}
+        ordered = sorted(missing, key=lambda e: (-routes[e], -int(recency[layer, e]), e))
     else:
         ordered = sorted(missing)
     plan = []

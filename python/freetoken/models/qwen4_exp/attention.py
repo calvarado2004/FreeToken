@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_parallel
-from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearOProj, LinearReplicated
-from freetoken.utils import aux_stream, maybe_run_parallel, nvtx_annotate
+from freetoken.distributed import get_tp_info
+from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearQKVMerged, LinearReplicated, LinearRowParallel
+from freetoken.layers.rotary import build_section_table, rope_cos_sin_table
+from freetoken.utils import aux_stream, div_even, maybe_run_parallel, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -143,25 +144,28 @@ class Qwen4ExpAttention(BaseOP):
     ships ``q_proj``/``k_proj``/``v_proj`` separately, so the loader concatenates along dim 0.
     Other keys keep the checkpoint names: ``o_proj.weight``, ``q_norm.weight``, ``k_norm.weight``
     (both zero-centered, loaded RAW), ``indexer.*``.
+
+    Under TP each rank owns ``num_q / tp`` query heads (with their gate halves) and the one KV
+    head they group under (KV heads are replicated when tp > num_kv); ``o_proj`` is row-parallel.
+    The indexer is replicated, so every rank selects the same tokens.
     """
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = "") -> None:
         self.layer_id = layer_id
-        tp = get_parallel().tp
-        self.num_q = config.num_qo_heads // tp.size
-        self.num_kv = config.num_kv_heads // tp.size
+        tp = get_tp_info().size
+        self.num_q = div_even(config.num_qo_heads, tp)
+        self.num_kv = div_even(config.num_kv_heads, tp, allow_replicate=True)
         self.head_dim = config.head_dim
         self.qo_attn_dim = self.num_q * self.head_dim
         self.kv_attn_dim = self.num_kv * self.head_dim
         self._qkv_split = [self.qo_attn_dim * 2, self.kv_attn_dim, self.kv_attn_dim]
-        full_q = config.num_qo_heads * self.head_dim
-        full_kv = config.num_kv_heads * self.head_dim
-        self.qkv_proj = LinearColParallelMerged(
-            config.hidden_size, [2 * full_q, full_kv, full_kv], has_bias=False,
+        # each q head carries its gate: 2*num_q head_dim-wide rows on the q side
+        self.qkv_proj = LinearQKVMerged(
+            config.hidden_size, self.head_dim, 2 * config.num_qo_heads, config.num_kv_heads, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.qkv_proj",
         )
-        self.o_proj = LinearOProj(
-            full_q, config.hidden_size, has_bias=False,
+        self.o_proj = LinearRowParallel(
+            config.num_qo_heads * self.head_dim, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         self.q_norm = GemmaPlusOneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -204,9 +208,8 @@ class TorchDenseQSAReference:
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
-        from freetoken.layers.rotary import build_section_table, rope_cos_sin_table
-
-        self.num_kv = config.num_kv_heads
+        tp = get_tp_info().size
+        self.num_kv = div_even(config.num_kv_heads, tp, allow_replicate=True)  # this rank's KV heads
         self.head_dim = config.head_dim
         self.sm_scale = config.attn_sm_scale or self.head_dim**-0.5
         self._cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}

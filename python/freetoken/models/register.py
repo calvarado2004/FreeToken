@@ -462,6 +462,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
     ),
+    "NemoChonkForCausalLM": ModelSpec(
+        "freetoken.models.nemochonk",
+        "NemoChonkForCausalLM",
+        spec_drafts=(("nano_mtp", "freetoken.models.nemochonk.mtp:NanoDraft"),),
+        validate_parallel="validate_parallel",
+    ),
     "MistralForCausalLM": ModelSpec(
         "freetoken.models.mistral",
         "MistralForCausalLM",
@@ -585,6 +591,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_GLM5_NEXT_PACKED,
         mm_processor=_GLM5_NEXT_PROCESSOR,
         encoders=_GLM5_NEXT_ENCODERS,
+        spec_drafts=(_DFLASH2,),
         validate_parallel="validate_parallel",
     ),
     # Text-only sibling (the text_config's own architectures entry).
@@ -592,6 +599,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.glm5_next",
         "Glm5NextForCausalLM",
         packed_modules_mapping=_GLM5_NEXT_PACKED,
+        spec_drafts=(_DFLASH2,),
         validate_parallel="validate_parallel",
     ),
     "Inkling2LoopForConditionalGeneration": ModelSpec(

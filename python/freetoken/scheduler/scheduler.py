@@ -101,6 +101,8 @@ class Scheduler(SchedulerIOMixin):
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
         self._bidirectional_mm = any(getattr(g, "bidirectional_mm_blocks", False) for g in config.model_config.attention_groups)
+        self._speculative = _speculative_config(config)
+        self._warned_non_greedy = False
         self.prefill_manager = PrefillManager(
             self.cache_manager,
             self.table_manager,
@@ -112,6 +114,10 @@ class Scheduler(SchedulerIOMixin):
 
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()
+        # speculative decoding totals stamped on every reply for /v1/stats: verify blocks run
+        # (one per request per verify step), draft tokens proposed, drafts accepted and committed
+        self.spec_totals = [0, 0, 0]
+        self.spec_accepted_per_position: list[int] = []
         # Abort acknowledgements are a terminal accounting barrier. Queue them while processing
         # inbound control messages, then flush only AFTER _process_last_data publishes any
         # sampled replies from the prior overlapped forward.
@@ -260,6 +266,33 @@ class Scheduler(SchedulerIOMixin):
         # table_idx can have its freshly copied prompt clobbered by the prior occupant's
         # still-pending output write -- corrupting tokens (e.g. dropping an image
         # placeholder, which the multimodal merge then rejects).
+        # Speculation cannot be overlapped as written. The loop below schedules and
+        # LAUNCHES batch N+1 before _process_last_data applies batch N's tokens. Plain
+        # decode survives that because complete_one() pre-advances device_len by exactly
+        # one -- the token count is known before the forward runs, which is why
+        # device_len legitimately leads the buffer by one.
+        #
+        # A speculative block contributes 1..k+1 tokens and the count is only known
+        # AFTER its verify. Overlapped, N+1 is scheduled as though nothing was accepted,
+        # so it re-drafts positions N already consumed. Measured directly:
+        #
+        #   draft ctx: 5 rows, positions 18..22   <- block N
+        #   draft ctx: 5 rows, positions 18..22   <- N+1, same positions, same proposals
+        #   draft ctx: 5 rows, positions 20..24   <- then a jump of two
+        #
+        # which duplicates tokens in the reply and makes the acceptance figure
+        # meaningless.
+        #
+        # vLLM overlaps and corrects for this by threading num_rejected into the next
+        # step's input preparation (valid_ctx_end = ctx_end - num_rejected in its
+        # dflash kernel). Without that correction the only correct option is to drain
+        # first, which costs the overlap but not the answer.
+        if self._speculative is not None and last_data is not None:
+            self.stream.wait_stream(self.engine.stream)
+            self._process_last_data(last_data)
+            self._flush_abort_acks()
+            last_data = None
+
         self.stream.wait_stream(self.engine.stream)
         forward_input = self._schedule_next_batch()
         ongoing_data = None
@@ -278,8 +311,10 @@ class Scheduler(SchedulerIOMixin):
         # full_to_window INSIDE the captured graph, so an unordered drain can redirect an
         # in-flight forward. copy_done only covers batch N; order against N+1 explicitly.
         self.stream.wait_stream(self.engine.stream)
-        self._process_last_data(last_data)
-        self._flush_abort_acks()
+        # None when the speculative drain above already handled it.
+        if last_data is not None:
+            self._process_last_data(last_data)
+            self._flush_abort_acks()
         return ongoing_data
 
     def normal_loop(self) -> None:
@@ -375,7 +410,12 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
-                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    spec_emitted = getattr(batch, "spec_emitted", None)
+                    if spec_emitted is not None:
+                        # a DSV4 dSpark step already appended its accepted block to req.input_ids
+                        msg = self._commit_appended_block(req, spec_emitted[i])
+                    else:
+                        msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -417,6 +457,8 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+                m.spec_blocks_total, m.spec_draft_tokens_total, m.spec_accepted_tokens_total = self.spec_totals
+                m.spec_accepted_per_position_total = list(self.spec_accepted_per_position) or None
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -428,8 +470,17 @@ class Scheduler(SchedulerIOMixin):
             swa_tokens=swa_tokens,
             generated=generated,
             # GPU time: under overlap the host drains the previous batch only after this forward is launched
-            prefill_s=batch.prefill_started.elapsed_time(copy_done) / 1e3 if batch.is_prefill else 0.0,
+            prefill_s=batch.prefill_started.elapsed_time(copy_done) / 1e3 if batch.is_prefill and not batch.speculative else 0.0,
         )
+        totals = getattr(self.status_reporter, "spec_totals", None)
+        if reply and totals is not None:
+            accepted, drafted, blocks, per_pos = totals
+            if blocks:
+                for m in reply:
+                    m.spec_accepted_tokens_total = accepted
+                    m.spec_draft_tokens_total = drafted
+                    m.spec_blocks_total = blocks
+                    m.spec_accepted_per_position_total = per_pos
         self.send_result(reply)
 
     def _drain_verify(self, batch: Batch, output, reply: List[DetokenizeMsg], new_finished_reqs: Set[Req]) -> int:
@@ -451,6 +502,14 @@ class Scheduler(SchedulerIOMixin):
             req.stats.stamp_token(now)
             req.stats.draft_n += k
             req.stats.draft_n_accepted += min(n, emitted)
+            self.spec_totals[0] += 1
+            self.spec_totals[1] += k
+            self.spec_totals[2] += min(n, emitted)
+            per = self.spec_accepted_per_position
+            if len(per) < k:
+                per.extend([0] * (k - len(per)))
+            for i in range(min(n, emitted)):
+                per[i] += 1
             reply.append(msg)
             # a timings_per_token request gets the snapshot on every reply, growing
             if msg.finished or req.sampling_params.timings_per_token:
@@ -505,17 +564,55 @@ class Scheduler(SchedulerIOMixin):
         )
         return msg, len(committed)
 
-    def _match_stop_str(self, req: Req) -> str | None:
+    def _commit_appended_block(self, req: Req, block: torch.Tensor) -> DetokenizeMsg:
+        """Reply for a DSV4 dSpark block already appended to ``req.input_ids``.
+
+        Each token gets its own stop check: an EOS at block position 2 ends the reply
+        there, and the rest of the block is past the reply's end.
+        """
+        tokens = [int(t) for t in block]
+        block_start = req.input_ids.numel() - len(tokens)
+        finished, finish_reason, matched_stop = False, None, None
+        visible: List[int] = []
+        for pos, tok in enumerate(tokens):
+            visible_len = block_start + pos + 1
+            hit_length = not req.can_decode and pos == len(tokens) - 1
+            hit_eos = not req.sampling_params.ignore_eos and tok in self.eos_token_ids
+            matched_stop = (
+                self._match_stop_str(req, end_len=visible_len)
+                if not hit_eos and req.sampling_params.stop_strs
+                else None
+            )
+            finished = hit_length or hit_eos or matched_stop is not None
+            if tok == self.toolcall_anchor_id and req.toolcall_anchor_len is None and not finished:
+                req.toolcall_anchor_len = visible_len
+            visible.append(tok)
+            if finished:
+                finish_reason = "stop" if (hit_eos or matched_stop is not None) else "length"
+                break
+        return DetokenizeMsg(
+            uid=req.uid,
+            next_tokens=visible,
+            finished=finished,
+            finish_reason=finish_reason,
+            matched_stop=matched_stop,
+            stop_strs=req.sampling_params.stop_strs or None,
+        )
+
+    def _match_stop_str(self, req: Req, end_len: int | None = None) -> str | None:
         """First stop string present in this request's generated tail, else None. Decodes
         only a short suffix (bounded by the longest stop string's char length, so a stop of
-        N chars spans at most N tokens) to keep the per-step cost small."""
+        N chars spans at most N tokens) to keep the per-step cost small. ``end_len``
+        makes a speculative block visible one token at a time: looking at the already-
+        appended whole block would let a stop in token 5 terminate the reply at token 1."""
         stop_strs = req.sampling_params.stop_strs
         prompt_len = req.max_device_len - req.output_len
-        if len(req.input_ids) <= prompt_len:
+        end_len = len(req.input_ids) if end_len is None else end_len
+        if end_len <= prompt_len:
             return None
         max_chars = max(len(s) for s in stop_strs)
-        tail_start = max(prompt_len, len(req.input_ids) - (max_chars + 1))
-        tail = self.tokenizer.decode(req.input_ids[tail_start:].tolist())
+        tail_start = max(prompt_len, end_len - (max_chars + 1))
+        tail = self.tokenizer.decode(req.input_ids[tail_start:end_len].tolist())
         for s in stop_strs:
             if s in tail:
                 return s
@@ -944,10 +1041,19 @@ class Scheduler(SchedulerIOMixin):
         batch.out_loc = self.engine.page_table[input_mapping]
         if self.engine.linear_backend is not None:
             self.engine.linear_backend.prepare_metadata(batch)
-        if not batch.is_prefill:
+        if not batch.is_prefill or getattr(batch, "speculative", False):
             # This batch's padded per-row page-table rows. Backends that snapshot the table for
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
-            batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
+            # A DSpark verify is phase="prefill" but its fixed-shape target graph uses
+            # the same device-addressed snapshot contract.
+            if getattr(batch, "speculative", False):
+                batch.active_table_idx = torch.tensor(
+                    [r.table_idx for r in batch.padded_reqs],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            else:
+                batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -980,9 +1086,64 @@ class Scheduler(SchedulerIOMixin):
         )
         if batch is None:
             return None
+        self._maybe_make_speculative(batch)
         forward_input = self._prepare_batch(batch)
         self._report_prompt_admissions(batch)
         return forward_input
+
+    def _maybe_make_speculative(self, batch: Batch) -> None:
+        """Turn a decode batch into a speculative block, in place.
+
+        A verify step is not a special kind of forward -- it is a PREFILL of ``1 + k``
+        tokens per request, each resuming from its own position. The engine already
+        builds exactly that from ``extend_len`` and ``cached_len``, so extending the
+        requests and flipping the phase is the whole change: allocation, positions, the
+        compressor carry and the per-position logits all follow.
+
+        The extra ``k`` tokens are the checkpoint's noise placeholder. Slots depend on
+        POSITIONS, not on token values, so ``allocate_paged`` can hand out every layer's
+        slots before the drafter has decided what the tokens are; ``_forward`` fills
+        them in immediately afterwards.
+        """
+        # getattr, not attribute access: the accounting tests drive this method on a
+        # partially built Scheduler, and speculation must be an opt-in that a stripped
+        # object simply does not have rather than something that breaks it.
+        spec = getattr(self, "_speculative", None)
+        if not hasattr(self, "_warned_non_greedy"):
+            self._warned_non_greedy = False
+        if spec is None or not batch.is_decode:
+            return
+        should_speculate = getattr(
+            getattr(self, "engine", None), "should_speculate", None
+        )
+        if should_speculate is not None and any(
+            not should_speculate(req) for req in batch.reqs
+        ):
+            return
+        gamma = spec.block_size
+        choose_width = getattr(getattr(self, "engine", None), "speculative_width", None)
+        if choose_width is not None:
+            gamma = min([gamma] + [int(choose_width(req, gamma)) for req in batch.reqs])
+        if gamma < 1:
+            return
+        for req in batch.reqs:
+            # Room for gamma proposals AND the bonus token; equality fits exactly.
+            # A request with less room decodes normally rather than being truncated.
+            if req.remain_len < gamma + 1:
+                return
+        # The target verify has anchor + gamma proposal rows.  The drafter takes the
+        # first gamma of those rows -- anchor + gamma-1 masks -- exactly as DSpark's
+        # sample-from-anchor layout specifies.
+        noise = torch.full((gamma,), spec.noise_token_id, dtype=self.token_pool.dtype)
+        for req in batch.reqs:
+            req.append_host(noise)
+            req.device_len += gamma
+        batch.phase = "prefill"
+        batch.speculative = True
+        batch.spec_block = gamma
+        # device_len now covers the whole block, so allocate_paged will size for it.
+        # Acceptance keeps only a prefix and must give the rest back through this.
+        batch.release_tail = self.cache_manager.release_speculative_tail
 
     def _report_prompt_admissions(self, batch: Batch) -> None:
         """Publish first-prefill accounting only after batch preparation succeeded.
@@ -1014,12 +1175,65 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
+        if getattr(batch, "speculative", False):
+            # Draft BEFORE the verify forward, over the same prepared batch: the draft
+            # replaces this batch's placeholder token ids in place, so the verify that
+            # follows scores the drafter's actual proposal.
+            batch.draft_confidence = self.engine.draft_into_batch(batch)
+            self.engine.adapt_speculative_batch(batch)
         forward_output = self.engine.forward_batch(batch, sample_args)
-        self.token_pool[output_mapping] = forward_output.next_tokens_gpu
+        if getattr(batch, "speculative", False):
+            # output_mapping was prepared before acceptance, when device_len still
+            # pointed past the whole gamma-wide verify span.  A rejection moves each
+            # request's live bonus position independently; writing through the stale
+            # mapping leaves noise at the next cycle's anchor.  Rebuild the tiny mapping
+            # from the post-acceptance frontiers.
+            rows = torch.tensor(
+                [req.table_idx for req in batch.reqs],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            positions = torch.tensor(
+                [req.device_len - 1 for req in batch.reqs],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.token_pool[rows, positions] = forward_output.next_tokens_gpu
+        else:
+            self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
 
 
+class _SpeculativeConfig(NamedTuple):
+    block_size: int
+    noise_token_id: int
+
+
+def _speculative_config(config) -> "_SpeculativeConfig | None":
+    """The run's speculative settings, or None when it will not speculate.
+
+    Reads the MODEL's own numbers rather than taking a block size on the command line:
+    dSpark's block width and noise token are properties of the checkpoint, and a run
+    that used different ones would put the drafter off its training distribution.
+    """
+    glm = getattr(config.model_config, "glm5_args", None)
+    if glm is not None and getattr(config, "speculative_mtp", False):
+        # GLM-5.3-Flash MTP drafts one token per step, so the block width is a serving
+        # choice rather than a checkpoint property. The placeholder id is never read: the
+        # drafter overwrites every proposal slot before the verify.
+        if not glm.mtp_layer_ids:
+            return None
+        return _SpeculativeConfig(block_size=int(config.speculative_mtp_steps), noise_token_id=0)
+    args = getattr(config.model_config, "dsv4_args", None)
+    if args is None or not getattr(args, "dspark_enabled", False):
+        return None
+    if not args.has_dspark:
+        return None
+    return _SpeculativeConfig(
+        block_size=args.dspark_block_size,
+        noise_token_id=args.dspark_noise_token_id,
+    )
 def _make_mrope_positions(batch: Batch, device: torch.device) -> torch.Tensor:
     """[3, N] rope rows: an image request's prompt tokens use their precomputed columns, everything else is sequence index + per-request delta."""
     needed = sum(r.extend_len for r in batch.padded_reqs)

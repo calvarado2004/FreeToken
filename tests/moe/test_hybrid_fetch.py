@@ -8,6 +8,9 @@ import json
 import os
 
 import pytest
+from freetoken.moe.offload_cache import OffloadMoeCache
+from types import SimpleNamespace
+from freetoken.engine.engine import Engine
 
 from freetoken.moe.bench_profile import PROFILE_VERSION, default_profile_path, fetch_fraction, layer_kind_key, load_layer_kinds, locked_fetch_fraction
 
@@ -61,3 +64,51 @@ def test_profile_lookup_prefers_the_gpu_uuid_file(tmp_path, monkeypatch):
     # this card's own file wins over the legacy one
     write(default_profile_path(uuid), "FAKE GPU", "card")
     assert load_layer_kinds(gpu_name="FAKE GPU", gpu_uuid=uuid) == {"k": "card"}
+
+
+def test_explicit_hybrid_fetch_fraction_overrides_profile_and_fixed_cap():
+    engine = Engine.__new__(Engine)
+    config = SimpleNamespace(
+        moe_hybrid_fetch_fraction=0.24,
+        moe_hybrid_max_fetch=1,
+    )
+    cache = SimpleNamespace(
+        num_experts=256,
+        hybrid_max_fetch=1,
+        hybrid_fetch_fraction=0.0,
+    )
+
+    engine._resolve_hybrid_fetch(config, cache)
+
+    assert cache.hybrid_max_fetch == 256
+    assert cache.hybrid_fetch_fraction == pytest.approx(0.24)
+
+
+@pytest.mark.parametrize("fraction", [float("nan"), float("inf"), -0.01, 1.01])
+def test_explicit_hybrid_fetch_fraction_rejects_invalid_programmatic_config(fraction):
+    engine = Engine.__new__(Engine)
+    config = SimpleNamespace(
+        moe_hybrid_fetch_fraction=fraction,
+        moe_hybrid_max_fetch=-1,
+    )
+    cache = SimpleNamespace(
+        num_experts=256,
+        hybrid_max_fetch=-1,
+        hybrid_fetch_fraction=0.0,
+    )
+
+    with pytest.raises(ValueError, match="finite and in \\[0, 1\\]"):
+        engine._resolve_hybrid_fetch(config, cache)
+
+
+def test_new_prefill_fence_supersedes_old_release_events():
+    # A verify-graph capture must not wait on release events the eager warm-up recorded.
+    cache = object.__new__(OffloadMoeCache)
+    cache.prefill_overlap = True
+    cache.prefill_copy_stream = None
+    cache.prefill_hit_d2d = False
+    cache._prefill_buffer_has_release_event = [True, True]
+
+    cache.begin_prefill()
+
+    assert cache._prefill_buffer_has_release_event == [False, False]

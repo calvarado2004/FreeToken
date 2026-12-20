@@ -1,0 +1,474 @@
+[
+ {
+  "id": "count-0",
+  "kind": "count",
+  "files": [
+   "count-0.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "2"
+ },
+ {
+  "id": "count-1",
+  "kind": "count",
+  "files": [
+   "count-1.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "3"
+ },
+ {
+  "id": "count-2",
+  "kind": "count",
+  "files": [
+   "count-2.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "4"
+ },
+ {
+  "id": "count-3",
+  "kind": "count",
+  "files": [
+   "count-3.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "5"
+ },
+ {
+  "id": "count-4",
+  "kind": "count",
+  "files": [
+   "count-4.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "6"
+ },
+ {
+  "id": "count-5",
+  "kind": "count",
+  "files": [
+   "count-5.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "7"
+ },
+ {
+  "id": "count-6",
+  "kind": "count",
+  "files": [
+   "count-6.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "8"
+ },
+ {
+  "id": "count-7",
+  "kind": "count",
+  "files": [
+   "count-7.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "9"
+ },
+ {
+  "id": "count-8",
+  "kind": "count",
+  "files": [
+   "count-8.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "5"
+ },
+ {
+  "id": "count-9",
+  "kind": "count",
+  "files": [
+   "count-9.png"
+  ],
+  "q": "How many circles are in this image? Reply with only the number.",
+  "a": "7"
+ },
+ {
+  "id": "ocr-0",
+  "kind": "ocr",
+  "files": [
+   "ocr-0.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "PRCQM5"
+ },
+ {
+  "id": "ocr-1",
+  "kind": "ocr",
+  "files": [
+   "ocr-1.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "VN8FNG"
+ },
+ {
+  "id": "ocr-2",
+  "kind": "ocr",
+  "files": [
+   "ocr-2.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "ASM6EB"
+ },
+ {
+  "id": "ocr-3",
+  "kind": "ocr",
+  "files": [
+   "ocr-3.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "JXZPG5"
+ },
+ {
+  "id": "ocr-4",
+  "kind": "ocr",
+  "files": [
+   "ocr-4.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "N3GLDA"
+ },
+ {
+  "id": "ocr-5",
+  "kind": "ocr",
+  "files": [
+   "ocr-5.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "JMMS3Z"
+ },
+ {
+  "id": "ocr-6",
+  "kind": "ocr",
+  "files": [
+   "ocr-6.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "Z6XRV8"
+ },
+ {
+  "id": "ocr-7",
+  "kind": "ocr",
+  "files": [
+   "ocr-7.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "S2J4KB"
+ },
+ {
+  "id": "ocr-8",
+  "kind": "ocr",
+  "files": [
+   "ocr-8.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "2Y9S7G"
+ },
+ {
+  "id": "ocr-9",
+  "kind": "ocr",
+  "files": [
+   "ocr-9.png"
+  ],
+  "q": "What code is written in this image? Reply with only the code.",
+  "a": "Z95HV9"
+ },
+ {
+  "id": "color-0",
+  "kind": "color",
+  "files": [
+   "color-0.png"
+  ],
+  "q": "There are three squares in a row. What color is the middle square? Reply with one word.",
+  "a": "yellow"
+ },
+ {
+  "id": "color-1",
+  "kind": "color",
+  "files": [
+   "color-1.png"
+  ],
+  "q": "There are three squares in a row. What color is the right square? Reply with one word.",
+  "a": "purple"
+ },
+ {
+  "id": "color-2",
+  "kind": "color",
+  "files": [
+   "color-2.png"
+  ],
+  "q": "There are three squares in a row. What color is the right square? Reply with one word.",
+  "a": "red"
+ },
+ {
+  "id": "color-3",
+  "kind": "color",
+  "files": [
+   "color-3.png"
+  ],
+  "q": "There are three squares in a row. What color is the middle square? Reply with one word.",
+  "a": "blue"
+ },
+ {
+  "id": "color-4",
+  "kind": "color",
+  "files": [
+   "color-4.png"
+  ],
+  "q": "There are three squares in a row. What color is the middle square? Reply with one word.",
+  "a": "yellow"
+ },
+ {
+  "id": "color-5",
+  "kind": "color",
+  "files": [
+   "color-5.png"
+  ],
+  "q": "There are three squares in a row. What color is the right square? Reply with one word.",
+  "a": "yellow"
+ },
+ {
+  "id": "color-6",
+  "kind": "color",
+  "files": [
+   "color-6.png"
+  ],
+  "q": "There are three squares in a row. What color is the middle square? Reply with one word.",
+  "a": "green"
+ },
+ {
+  "id": "color-7",
+  "kind": "color",
+  "files": [
+   "color-7.png"
+  ],
+  "q": "There are three squares in a row. What color is the middle square? Reply with one word.",
+  "a": "red"
+ },
+ {
+  "id": "chart-0",
+  "kind": "chart",
+  "files": [
+   "chart-0.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "A"
+ },
+ {
+  "id": "chart-1",
+  "kind": "chart",
+  "files": [
+   "chart-1.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "D"
+ },
+ {
+  "id": "chart-2",
+  "kind": "chart",
+  "files": [
+   "chart-2.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "E"
+ },
+ {
+  "id": "chart-3",
+  "kind": "chart",
+  "files": [
+   "chart-3.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "D"
+ },
+ {
+  "id": "chart-4",
+  "kind": "chart",
+  "files": [
+   "chart-4.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "C"
+ },
+ {
+  "id": "chart-5",
+  "kind": "chart",
+  "files": [
+   "chart-5.png"
+  ],
+  "q": "Which bar in this chart is the tallest? Reply with only its letter.",
+  "a": "B"
+ },
+ {
+  "id": "spatial-0",
+  "kind": "spatial",
+  "files": [
+   "spatial-0.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "above"
+ },
+ {
+  "id": "spatial-1",
+  "kind": "spatial",
+  "files": [
+   "spatial-1.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "below"
+ },
+ {
+  "id": "spatial-2",
+  "kind": "spatial",
+  "files": [
+   "spatial-2.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "above"
+ },
+ {
+  "id": "spatial-3",
+  "kind": "spatial",
+  "files": [
+   "spatial-3.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "below"
+ },
+ {
+  "id": "spatial-4",
+  "kind": "spatial",
+  "files": [
+   "spatial-4.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "above"
+ },
+ {
+  "id": "spatial-5",
+  "kind": "spatial",
+  "files": [
+   "spatial-5.png"
+  ],
+  "q": "Is the red circle above or below the blue square? Reply with one word: above or below.",
+  "a": "below"
+ },
+ {
+  "id": "multi-0",
+  "kind": "multi",
+  "files": [
+   "pair-0-0.png",
+   "pair-0-1.png"
+  ],
+  "q": "Each of the two images shows one number. What is the sum of the two numbers? Reply with only the number.",
+  "a": "103"
+ },
+ {
+  "id": "multi-1",
+  "kind": "multi",
+  "files": [
+   "pair-1-0.png",
+   "pair-1-1.png"
+  ],
+  "q": "Each of the two images shows one number. What is the sum of the two numbers? Reply with only the number.",
+  "a": "77"
+ },
+ {
+  "id": "multi-2",
+  "kind": "multi",
+  "files": [
+   "pair-2-0.png",
+   "pair-2-1.png"
+  ],
+  "q": "Each of the two images shows one number. What is the sum of the two numbers? Reply with only the number.",
+  "a": "94"
+ },
+ {
+  "id": "multi-3",
+  "kind": "multi",
+  "files": [
+   "pair-3-0.png",
+   "pair-3-1.png"
+  ],
+  "q": "Each of the two images shows one number. What is the sum of the two numbers? Reply with only the number.",
+  "a": "27"
+ },
+ {
+  "id": "video-0",
+  "kind": "video",
+  "files": [
+   "video-left-to-right.mp4"
+  ],
+  "q": "In which direction does the red square move during the video? Reply with one of: left-to-right, right-to-left, top-to-bottom, bottom-to-top.",
+  "a": "left-to-right"
+ },
+ {
+  "id": "video-1",
+  "kind": "video",
+  "files": [
+   "video-right-to-left.mp4"
+  ],
+  "q": "In which direction does the red square move during the video? Reply with one of: left-to-right, right-to-left, top-to-bottom, bottom-to-top.",
+  "a": "right-to-left"
+ },
+ {
+  "id": "video-2",
+  "kind": "video",
+  "files": [
+   "video-top-to-bottom.mp4"
+  ],
+  "q": "In which direction does the red square move during the video? Reply with one of: left-to-right, right-to-left, top-to-bottom, bottom-to-top.",
+  "a": "top-to-bottom"
+ },
+ {
+  "id": "video-3",
+  "kind": "video",
+  "files": [
+   "video-bottom-to-top.mp4"
+  ],
+  "q": "In which direction does the red square move during the video? Reply with one of: left-to-right, right-to-left, top-to-bottom, bottom-to-top.",
+  "a": "bottom-to-top"
+ },
+ {
+  "id": "video-4",
+  "kind": "video",
+  "files": [
+   "video-circle-first.mp4"
+  ],
+  "q": "Is the blue circle visible in the first half or the second half of the video? Reply with one word: first or second.",
+  "a": "first"
+ },
+ {
+  "id": "video-5",
+  "kind": "video",
+  "files": [
+   "video-circle-second.mp4"
+  ],
+  "q": "Is the blue circle visible in the first half or the second half of the video? Reply with one word: first or second.",
+  "a": "second"
+ },
+ {
+  "id": "video-6",
+  "kind": "video",
+  "files": [
+   "video-flash-2.mp4"
+  ],
+  "q": "A green square appears and disappears during the video. How many separate times does it appear? Reply with only the number.",
+  "a": "2"
+ },
+ {
+  "id": "video-7",
+  "kind": "video",
+  "files": [
+   "video-flash-3.mp4"
+  ],
+  "q": "A green square appears and disappears during the video. How many separate times does it appear? Reply with only the number.",
+  "a": "3"
+ }
+]
