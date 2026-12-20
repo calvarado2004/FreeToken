@@ -101,7 +101,10 @@ class Qwen4ExpDecoderLayer(BaseOP):
         else:
             block_output = self.self_attn.forward(block_input, batch)
         hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
-        return hidden, (self.mlp.forward_parts(block_input), inject)
+        # Shared and routed outputs are rank-local under TP. Gate and sum them,
+        # then reduce exactly once before the next residual mix sees the result.
+        output = self.mlp.forward(block_input) if self.mlp._tp_size > 1 else self.mlp.forward_parts(block_input)
+        return hidden, (output, inject)
 
     def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Apply the MoE combine that ``forward`` returns."""

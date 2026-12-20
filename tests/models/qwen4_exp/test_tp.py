@@ -255,3 +255,20 @@ def test_fp8_block_expert_kernel_takes_whole_blocks_per_rank():
     layout = kernel.layout(cfg(4))
     assert layout["gate_up"].shape == (256, 2048) and layout["down"].shape == (2048, 128)
     assert layout["gate_up_scale"].shape[0] == 2 and layout["down_scale"].shape[0] == 16
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_residual_mix_receives_reduced_moe_under_tp(tp):
+    from freetoken.models.qwen4_exp.model import Qwen4ExpDecoderLayer
+
+    partial = (object(), object(), object())
+    reduced = object()
+    mixer = SimpleNamespace(mix=lambda hidden, pending: (hidden, hidden, None))
+    layer = SimpleNamespace(
+        _layer_id=0, ple=None, _is_linear=True,
+        attn_hyper_connection=mixer, mlp_hyper_connection=mixer,
+        linear_attn=SimpleNamespace(forward=lambda x: x),
+        mlp=SimpleNamespace(_tp_size=tp, forward=lambda x: reduced, forward_parts=lambda x: partial),
+    )
+    _, (output, _) = Qwen4ExpDecoderLayer.forward(layer, torch.ones(1, 4), None)
+    assert output is (reduced if tp > 1 else partial)
