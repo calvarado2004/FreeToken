@@ -218,10 +218,20 @@ class NemoChonkForCausalLM(BaseLLMModel):
         pool.store_kv(k, v, batch.out_loc, slot)
         table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
         # The scheduler table addresses individual tokens, even for multi-token allocator pages.
-        y = qsa_sparse_paged_attention(
-            q, pool.k_cache(slot).view(-1, 1, 1, 256), pool.v_cache(slot).view(-1, 1, 1, 256),
-            indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
-        )
+        keys_kv = pool.k_cache(slot).view(-1, 256)
+        values_kv = pool.v_cache(slot).view(-1, 256)
+        if end <= self.config.index_topk:
+            # All causal keys participate. A single FP32 softmax avoids split-K reductions
+            # changing the route of a later expert when the prefill chunk size changes.
+            rows = table[0].long()
+            scores = (q.float() @ keys_kv[rows].float().T) * (256 ** -0.5)
+            scores.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+            y = (scores.softmax(-1) @ values_kv[rows].float()).to(x.dtype)
+        else:
+            y = qsa_sparse_paged_attention(
+                q, keys_kv.view(-1, 1, 1, 256), values_kv.view(-1, 1, 1, 256),
+                indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
+            )
         return self.tp.all_reduce(self.linear(y.flatten(1), p + "wo"))
 
     def dense(self, x, p):
