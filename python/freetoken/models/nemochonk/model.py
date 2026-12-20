@@ -274,4 +274,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         self._offset = start + len(ids)
         last = self.read(streams[-1:], "", "final")
         logits = torch.mm(last, self.weight("output.weight").T, out_dtype=torch.float32)
-        return self.tp.all_gather(logits).view(1, -1)
+        # PyNCCL only dispatches 16-bit tensors. All-gather copies bytes without arithmetic,
+        # so transport both halves of each FP32 logit and restore the dtype without rounding.
+        gathered = self.tp.all_gather(logits.view(torch.bfloat16))
+        return gathered.view(torch.float32).view(1, -1)
