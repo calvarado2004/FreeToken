@@ -702,6 +702,8 @@ class Engine:
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        if getattr(config.model_config, "model_type", None) == "nemochonk" and tp.size > 1:
+            self.sampler.sampling_group = tp
 
         # padded rows replay this request, so it carries one token per decode row
         self.dummy_req = Req(
@@ -2164,8 +2166,8 @@ def _adjust_config(config: EngineConfig):
             raise ValueError("NemoChonk requires BF16 weights and KV")
         if config.max_seq_len > model_config.rotary_config.max_position:
             raise ValueError("NemoChonk's eager indexer supports at most 8192 tokens")
-        if config.speculative_algorithm or config.moe_cpu_layers or config.moe_strategy not in ("auto", "offload", "fused"):
-            raise ValueError("NemoChonk supports ordinary GPU decode with MXFP4 experts")
+        if config.speculative_algorithm not in (None, "mtp") or config.moe_cpu_layers or config.moe_strategy not in ("auto", "offload", "fused"):
+            raise ValueError("NemoChonk supports GPU decode with MXFP4 experts and optional MTP")
         if config.tp_info.size > 1:
             if config.moe_strategy == "fused":
                 raise ValueError("NemoChonk tensor parallelism requires offloaded experts")

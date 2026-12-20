@@ -465,6 +465,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
     "NemoChonkForCausalLM": ModelSpec(
         "freetoken.models.nemochonk",
         "NemoChonkForCausalLM",
+        spec_drafts=(("nano_mtp", "freetoken.models.nemochonk.mtp:NanoDraft"),),
         validate_parallel="validate_parallel",
     ),
     "MistralForCausalLM": ModelSpec(

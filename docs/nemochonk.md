@@ -8,7 +8,9 @@ The decoder follows 72 sublayers with 32 Gated DeltaProduct mixers, eight sparse
 
 The [reference implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia) targets newer GPUs. The Ampere port uses stored BF16 dense projections directly, BF16 KV and BF16 index keys. This bypasses MXFP8 conversion and FP8 indexer rounding. Routing, selected positions and logits may differ. Compare against the reference before relying on generated answers.
 
-The initial scope is one text request at a time, at most 8,192 total tokens. Prefix sharing, CUDA graphs and speculation are disabled because the recurrent state and index keys belong to a single request. Start every fresh request at offset zero. Vision, tool calls, MTP and CPU or hybrid expert compute are unsupported.
+The initial scope is one text request at a time, at most 8,192 total slots. Prefix sharing and CUDA graphs are disabled because the recurrent state and index keys belong to a single request. Start every fresh request at offset zero. Vision, tool calls and CPU or hybrid expert compute are unsupported.
+
+The optional MTP path unrolls one checkpoint layer three times. Its own packed experts stay on GPU, sharded along the intermediate dimension. It reuses both target embedding and head. The draft pairs each final target feature with the following token and recomputes provisional rows from verified features on the next step. The target verifies the pending token plus all drafts together. For each GDP layer it saves a state after the third update of every token and restores the convolution window and FP32 state at the committed boundary. The scheduler reserves three slots for speculative rows. Omit both speculative flags for plain decoding.
 
 ## Four-GPU verification
 
@@ -18,6 +20,8 @@ Use an idle machine. The opt-in checkpoint test loads the actual weights, compar
 python -m pytest -q tests/models/nemochonk tests/moe/test_expert_shard.py
 CUDA_DEVICE_ORDER=PCI_BUS_ID NEMOCHONK_CHECKPOINT="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" \
   python -m pytest -s -q tests/models/nemochonk/test_nano.py -k tp4_checkpoint
+CUDA_DEVICE_ORDER=PCI_BUS_ID NEMOCHONK_MTP_CHECKPOINT="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" \
+  python -m pytest -s -q tests/models/nemochonk/test_mtp.py -k mtp_tp4
 ```
 
 For TP greater than one, the engine requires GPU offload and NUMA host pools. Each worker binds to the intersection of its GPU's local CPUs and its inherited CPU set before communication starts. The upstream planner places ranks by PCI locality even when GPU ordinals are interleaved. Unknown locality, rejected memory binding, or resident expert pages outside the assigned node stop startup. Check each rank's CPU list, the placement report, and every rank's pinned-page counts.
@@ -33,6 +37,7 @@ FREETOKEN_CHECK_SPLIT_EXPERTS=1 ft serve \
   --model-path "$HOME/models/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu 0,1,2,3 --tp-size 4 --moe-strategy offload --moe-host-pool numa \
   --moe-cache-size 10000 --expert-load serial --max-running-requests 1 \
+  --speculative-algorithm mtp --speculative-num-steps 3 --enable-timings-report \
   --max-seq-len-override 8192 --num-tokens 8192 --max-prefill-length 128 \
   --cache-type naive --attention-backend triton --dtype bfloat16 --text-model-only \
   --host 127.0.0.1 --port 8087
