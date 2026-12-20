@@ -134,6 +134,32 @@ def _run(rank, path):
             spec.release(req)
         return result
 
+    def exercise_high_slots():
+        from freetoken.kernel import mxfp4_splitk_gemv_triton
+
+        # Use the unpopulated slot pool itself to avoid a second 5 GiB allocation.
+        cache = engine.moe_offload_cache
+        banks = dict(zip(cache.bank_schema, cache.pool_bank_views(0)))
+        cache.reset()
+        for role in ("up", "down"):
+            w, s = banks[role], banks[role + "_scale"]
+            first_large = (2**31 - 1) // w.view(torch.int16).stride(0) + 1
+            if len(w) <= first_large:
+                continue
+            last = len(w) - 1
+            slots = sorted({first_large - 1, first_large, last})
+            for i, slot in enumerate(slots):
+                w[slot].fill_((i + 1) * 0x11)
+                s[slot].fill_(127)
+            ids = torch.tensor(slots, device=engine.device, dtype=torch.int32)
+            k = 2 * w.shape[1]
+            x = torch.ones((len(ids), k), device=engine.device, dtype=torch.bfloat16)
+            out = mxfp4_splitk_gemv_triton(x, w, s, None, ids, w.shape[2], k, k, 8)
+            for i, row in enumerate(out):
+                assert (row == (i + 1) * 0.5 * k).all()
+            if rank == 0:
+                print(f"NANO_IO {role} checked slots {slots}", flush=True)
+
     def compare_io():
         from pathlib import Path
         from unittest.mock import patch
@@ -277,6 +303,7 @@ def _run(rank, path):
                   f"peak_reserved_MiB={torch.cuda.max_memory_reserved()//2**20}", flush=True)
 
     try:
+        exercise_high_slots()
         if os.getenv("NEMOCHONK_IO_AB"):
             compare_io()
         for i, (prompt, budget) in enumerate((
