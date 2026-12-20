@@ -490,6 +490,9 @@ class NemoChonkForCausalLM(BaseLLMModel):
         streams = self.embeddings(ids).unsqueeze(1).expand(-1, 3, -1)
         eligible = (verify and len(ids) == 4 and self.graph_verify and self.reuse_ops
                     and self.tp.size == 4 and not split_check.ENABLED and start > 0)
+        if eligible and self._warm:
+            for graph in self._graphs.values():
+                graph.stage_history(self._history)
         slot = 0
         for i, blocks in enumerate(self._sections):
             attention = None
@@ -501,6 +504,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             if eligible and self._warm:
                 if i not in self._graphs:
                     graph = VerifySection(self, blocks, streams, attention, self._graph_pool)
+                    graph.stage_history(self._history)
                     self._graphs[i] = graph
                     if self._graph_pool is None:
                         self._graph_pool = graph.graph.pool()

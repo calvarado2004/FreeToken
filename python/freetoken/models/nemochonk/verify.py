@@ -54,12 +54,17 @@ class VerifySection:
         finally:
             model._history = live
 
+    def stage_history(self, history):
+        # A later section's outputs can occupy an earlier section's temporary
+        # storage in the shared pool. Save all accepted rows before replay 0.
+        if self.keys:
+            incoming = list(_inputs(None, None, history, self.keys))[1:]
+            torch._foreach_copy_(self.inputs[-len(incoming):], incoming)
+
     def replay(self, streams, attention, history):
-        # Distinct storage for input and output allows the previous committed
-        # prefix to point into the output buffers until this copy is enqueued.
-        sources = list(_inputs(streams, attention, history, self.keys))
-        for dest, src in zip(self.inputs, sources):
-            dest.copy_(src)
+        self.inputs[0].copy_(streams)
+        if attention is not None:
+            self.inputs[1].copy_(attention)
         self.graph.replay()
         history.update(self.history)
         return self.output

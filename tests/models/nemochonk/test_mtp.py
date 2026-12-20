@@ -90,8 +90,10 @@ def _run(rank, path):
             if checked.get(i, 0) >= 3:
                 return replay(section, streams, attention, history)
             checked[i] = checked.get(i, 0) + 1
-            saved = {p: ({k: t.clone() for k, t in history[p][0].items()}, history[p][1].clone())
-                     for p in section.keys}
+            if i == 0:
+                check.saved = {p: ({k: t.clone() for k, t in conv.items()}, state.clone())
+                               for p, (conv, state) in history.items()}
+            saved = {p: check.saved[p] for p in section.keys}
             out = replay(section, streams, attention, history)
             model._history = saved
             try:
