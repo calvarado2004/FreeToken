@@ -14,9 +14,82 @@
 +            "Low, high or max reasoning effort. Images and tools are unavailable."
 +        ),
 +        service=FREETOKEN_NANO_SERVICE,
-@@ -718,0 +731 @@
+@@ -569,0 +582,69 @@
++class FreeTokenResources:
++    """Sample only populated switcher units. Linux cgroup v2 includes their descendants."""
++
++    def __init__(self, root=Path("/sys/fs/cgroup/system.slice"), meminfo=Path("/proc/meminfo")):
++        self.root = root
++        self.meminfo = meminfo
++        self.previous = {}
++
++    @staticmethod
++    def _stat(path):
++        return {key: int(n) for key, n in (line.split() for line in path.read_text().splitlines())}
++
++    def sample(self):
++        now = time.monotonic()
++        try:
++            total = next(int(row.split()[1]) * 1024 for row in self.meminfo.read_text().splitlines()
++                         if row.startswith("MemTotal:"))
++            cpus = os.sysconf("SC_NPROCESSORS_ONLN")
++            if total <= 0 or cpus <= 0 or not self.root.is_dir():
++                raise ValueError
++            current = {}
++            ram = shared = charged = processes = 0
++            cores = 0.0
++            ready = True
++            for profile in PROFILES.values():
++                unit = self.root / profile.service
++                try:
++                    inode = unit.stat().st_ino
++                except FileNotFoundError:
++                    continue
++                if not self._stat(unit / "cgroup.events")["populated"]:
++                    continue
++                usage = self._stat(unit / "cpu.stat")["usage_usec"]
++                memory = self._stat(unit / "memory.stat")
++                # file_mapped already includes mapped tmpfs expert banks. Never add
++                # shmem a second time or sum RSS across the tensor-parallel ranks.
++                ram += memory["anon"] + memory["file_mapped"]
++                shared += memory["shmem"]
++                charged += int((unit / "memory.current").read_text())
++                processes += sum(len(f.read_text().split()) for f in unit.rglob("cgroup.procs"))
++                if unit.stat().st_ino != inode:
++                    raise ValueError
++                key = (profile.service, inode)
++                prev = self.previous.get(key)
++                if prev is None or now <= prev[0] or usage < prev[1] or now - prev[0] > 10:
++                    current[key] = (now, usage, None)
++                    ready = False
++                elif now - prev[0] < 0.75:
++                    current[key] = prev
++                    ready &= prev[2] is not None
++                    cores += prev[2] or 0
++                else:
++                    used = (usage - prev[1]) / (1_000_000 * (now - prev[0]))
++                    cores += used
++                    current[key] = (now, usage, used)
++        except (OSError, ValueError, KeyError, StopIteration, IndexError):
++            self.previous = {}
++            return {"ok": False}
++        self.previous = current
++        return {
++            "ok": True, "services": [name for name, _ in current], "processes": processes,
++            "cpu_count": cpus, "cpu_used": cores if ready else None,
++            "ram_bytes": ram, "ram_total_bytes": total, "shmem_bytes": shared, "charged_bytes": charged,
++        }
++
++
++resources = FreeTokenResources()
++
++
+@@ -572 +653 @@
+-    return {**data, "host": HOSTNAME}
++    return {**data, "host": HOSTNAME, "freetoken": resources.sample()}
+@@ -718,0 +800 @@
 +    "mistral-5-nano.gif": "image/gif",
-@@ -1173,2 +1186,7 @@
+@@ -1173,2 +1255,7 @@
 -    if speculative and window is None:
 -        window = freetoken_spec_window(None, (0.0, speculative))
 +    # Rates still decay to zero when idle. Keep a meaningful, labelled
@@ -26,31 +99,31 @@
 +        ratios = freetoken_spec_window(None, (0.0, speculative))
 +        if window is None:
 +            window = ratios
-@@ -1180,0 +1199 @@
+@@ -1180,0 +1268 @@
 +        "spec_since_start": bool(ratios and ratios["blocks"] and ratios["window_seconds"] is None),
-@@ -1189 +1208 @@
+@@ -1189 +1277 @@
 -            "tokens_per_step": window["mean_acceptance_length"] if window else None,
 +            "tokens_per_step": ratios["mean_acceptance_length"] if ratios else None,
-@@ -1192,3 +1211,3 @@
+@@ -1192,3 +1280,3 @@
 -            "acceptance_rate": window["acceptance_rate"] if window else None,
 -            "mean_acceptance_length": window["mean_acceptance_length"] if window else None,
 -            "per_position": window["per_position"] if window else [],
 +            "acceptance_rate": ratios["acceptance_rate"] if ratios else None,
 +            "mean_acceptance_length": ratios["mean_acceptance_length"] if ratios else None,
 +            "per_position": ratios["per_position"] if ratios else [],
-@@ -1206,0 +1226,2 @@
+@@ -1206,0 +1295,2 @@
 +            "kv_used_pages": used_pages if total_pages else None,
 +            "kv_total_pages": total_pages or None,
-@@ -1229,0 +1251 @@
+@@ -1229,0 +1320 @@
 +        self._instance = None
-@@ -1245,0 +1268,4 @@
+@@ -1245,0 +1337,4 @@
 +        instance = (stats.get("instance_id"), (stats.get("model") or {}).get("id"))
 +        if instance != self._instance:
 +            self._spec = []
 +            self._instance = instance
-@@ -3326,0 +3353 @@
+@@ -3326,0 +3422 @@
 +    "nemochonk": {"temperature": 1.0, "top_p": 1.0},
-@@ -3995,0 +4023,29 @@
+@@ -3995,0 +4092,29 @@
 +    #profile-cards .card-inner {
 +      display: flex;
 +      flex-direction: column;
@@ -80,13 +153,13 @@
 +      #profile-cards .row { display: grid; align-items: center; }
 +    }
 +
-@@ -4394 +4450 @@
+@@ -4394 +4519 @@
 -      grid-template-columns: repeat(3, minmax(0, 1fr));
 +      grid-template-columns: repeat(5, minmax(0, 1fr));
-@@ -4398 +4454 @@
+@@ -4398 +4523 @@
 -    @media (max-width: 1080px) {
 +    @media (max-width: 1060px) {
-@@ -4400,3 +4456,10 @@
+@@ -4400,3 +4525,10 @@
 -    }
 -
 -    @media (max-width: 620px) {
@@ -100,45 +173,102 @@
 +      .gauge-grid .gauge svg { max-width: 130px; }
 +    }
 +    @media (max-width: 374px) {
-@@ -4457 +4520,2 @@
+@@ -4457 +4589,2 @@
 -      font: 900 19px ui-sans-serif, system-ui, sans-serif;
 +      font: 900 16px ui-sans-serif, system-ui, sans-serif;
 +      font-variant-numeric: tabular-nums;
-@@ -4471,0 +4536 @@
+@@ -4471,0 +4605 @@
 +    .gauge-value-arc[stroke-dasharray="0.00 100"] { stroke-linecap: butt; }
-@@ -4748 +4813 @@
+@@ -4524,0 +4659,11 @@
++    }
++
++    #host-gauges {
++      display: grid;
++      grid-template-columns: repeat(2, minmax(0, 1fr));
++      gap: 12px;
++      margin: 14px 0;
++    }
++    @media (max-width: 520px) {
++      #host-gauges .gauge { padding-inline: 4px; }
++      #host-gauges .gauge-title { font-size: 10px; }
+@@ -4748 +4893 @@
 -          stops the other one first.
 +          stops the current profile first.
-@@ -4763 +4828 @@
+@@ -4763 +4908 @@
 -            2 FreeToken profiles — both bind :8081, so only one may be active at a time
 +            Loading FreeToken profiles…
-@@ -4984,0 +5050 @@
+@@ -4860,0 +5006,11 @@
++    </section>
++
++    <section class="gpu-panel">
++      <div class="gpu-top">
++        <div>
++          <h2>Lenovo ThinkStation · FreeToken</h2>
++          <div class="gpu-meta" id="host-note">Reading service counters…</div>
++        </div>
++      </div>
++      <div id="host-gauges"></div>
++      <div id="host-memory" class="gpu-meta"></div>
+@@ -4984,0 +5141 @@
 +      if (name.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
-@@ -5217,0 +5284 @@
+@@ -5143,0 +5301,30 @@
++    const hostGauges = [
++      {key: "ft-cpu", title: "FreeToken CPU", sub: "Logical CPUs", unit: "PERCENT",
++       min: 0, max: 100, color: "var(--violet)", format: v => v > 0 && v < .1 ? "<0.1" : v.toFixed(1)},
++      {key: "ft-ram", title: "FreeToken RAM", sub: "Resident memory", unit: "GiB",
++       min: 0, max: 1, color: "var(--blue)", format: v => v.toFixed(1)},
++    ];
++
++    function renderResources(sample) {
++      const target = document.getElementById("host-gauges");
++      if (!target.children.length) target.innerHTML = hostGauges.map(s => gaugeMarkup(s, null)).join("");
++      const valid = sample && sample.ok;
++      const gib = bytes => bytes / 1073741824;
++      const cpu = valid && isNum(sample.cpu_used) ? sample.cpu_used : null;
++      const total = valid ? gib(sample.ram_total_bytes) : null;
++      const ram = valid ? gib(sample.ram_bytes) : null;
++      hostGauges[1].max = valid ? Math.ceil(total) : 1;
++      setGauge(hostGauges[0], cpu === null ? null : cpu * 100 / sample.cpu_count);
++      setGauge(hostGauges[1], ram);
++      target.querySelector("#gauge-ft-cpu .gauge-sub").textContent = cpu === null
++        ? (valid ? "Sampling CPU…" : "No data") : `${cpu.toFixed(2)} / ${sample.cpu_count} logical CPUs`;
++      target.querySelector("#gauge-ft-ram .gauge-sub").textContent = valid
++        ? `${(ram * 100 / total).toFixed(1)}% of ${total.toFixed(1)} GiB` : "No data";
++      document.getElementById("host-note").textContent = !valid ? "Service counters unavailable"
++        : !sample.services.length ? "No FreeToken service running"
++        : `${sample.services.join(", ")} · ${sample.processes} processes including workers`;
++      document.getElementById("host-memory").textContent = valid && sample.services.length
++        ? `Resident RAM counts shared mappings once. The service uses ${gib(sample.shmem_bytes).toFixed(1)} GiB of shared memory and is charged ${gib(sample.charged_bytes).toFixed(1)} GiB including cache and kernel memory.`
++        : "";
++    }
++
+@@ -5145,0 +5333 @@
++      renderResources(gpuInfo && gpuInfo.freetoken);
+@@ -5217,0 +5406 @@
 +      const icon = modelIconSrc(profile.key);
-@@ -5240,0 +5308 @@
+@@ -5240,0 +5430 @@
 +            ${icon ? `<img class="profile-icon" src="${icon}" alt="" width="116" height="116"/>` : ""}
-@@ -5273,0 +5342,2 @@
+@@ -5273,0 +5464,2 @@
 +      document.getElementById("profiles-note").textContent =
 +        `${data.profiles.length} FreeToken profiles · One active at a time on port 8081`;
-@@ -5571 +5641 @@
+@@ -5571 +5763 @@
 -        format: v => v.toFixed(1),
 +        format: v => v > 0 && v < 0.1 ? "<0.1" : v.toFixed(1),
-@@ -5585 +5655 @@
+@@ -5585 +5777 @@
 -        sub: "SM occupancy",
 +        sub: "GPU busy time",
-@@ -5815 +5885 @@
+@@ -5815 +6007 @@
 -        ["Drafts verified", fmtInt(spec.drafts)],
 +        ["Blocks verified", fmtInt(spec.drafts)],
-@@ -5830,0 +5901 @@
+@@ -5830,0 +6023 @@
 +      document.querySelector("#gauge-kv .gauge-sub").textContent = "paged pool in use";
-@@ -5850,3 +5921,2 @@
+@@ -5850,3 +6043,2 @@
 -      if (isNum(data.spec_positions) && data.spec_positions > 0) {
 -        lengthSpec.max = 1 + data.spec_positions;
 -      }
 +      lengthSpec.max = isNum(data.spec_positions) && data.spec_positions > 0
 +        ? 1 + data.spec_positions : 6;
-@@ -5860,3 +5930,4 @@
+@@ -5860,3 +6052,4 @@
 -      perfNote.textContent = isNum(data.spec_window_seconds)
 -        ? `${model} · live engine counters · MTP over ${fmtNum(data.spec_window_seconds, 1)} s · /v1/stats`
 -        : `${model} · live engine counters · /v1/stats`;
@@ -146,13 +276,13 @@
 +        : isNum(data.spec_window_seconds) ? `MTP over ${fmtNum(data.spec_window_seconds, 1)} s`
 +        : "Awaiting MTP data";
 +      perfNote.textContent = `${model} · Live rates · ${scope} · /v1/stats`;
-@@ -5864,0 +5936,5 @@
+@@ -5864,0 +6058,5 @@
 +      const kv = data.instant || {};
 +      document.querySelector("#gauge-kv .gauge-sub").textContent =
 +        isNum(kv.kv_used_pages) && kv.kv_total_pages
 +          ? `${fmtInt(kv.kv_used_pages)} / ${fmtInt(kv.kv_total_pages)} pages`
 +          : "paged pool in use";
-@@ -8378,0 +8455 @@
+@@ -8378,0 +8577 @@
 +      if (value.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
 --- a/test_app.py
 +++ b/test_app.py
@@ -184,8 +314,7 @@
 @@ -876,0 +886,2 @@
 +        self.assertEqual(payload["instant"]["kv_used_pages"], 2400)
 +        self.assertEqual(payload["instant"]["kv_total_pages"], 9600)
-@@ -1072,0 +1084,18 @@
-+
+@@ -1073,0 +1085,18 @@
 +    def test_idle_ratios_use_lifetime_totals_while_rates_decay(self):
 +        stats = dict(FREETOKEN_STATS, speculative=spec_counters(6, 12, 4, [3, 2, 1]))
 +        reports, _ = self.run_sampler(app.PerfSampler(), [stats, stats], [0.0, 12.0])
@@ -203,3 +332,38 @@
 +        reports, _ = self.run_sampler(app.PerfSampler(), [a, b], [0.0, 2.0])
 +        self.assertIsNone(reports[-1]["spec_window_seconds"])
 +        self.assertEqual(reports[-1]["spec"]["acceptance_rate"], 1 / 6)
++
+@@ -1188,0 +1218,33 @@
++
++
++class ResourceTests(unittest.TestCase):
++    def test_unit_totals_include_workers_and_exclude_unrelated_services(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            (root / "meminfo").write_text("MemTotal: 2048 kB\n")
++            sample = app.FreeTokenResources(root, root / "meminfo")
++            self.assertEqual(sample.sample()["services"], [])
++            (root / "other.service").mkdir()
++            unit = root / app.FREETOKEN_NANO_SERVICE
++            (unit / "workers").mkdir(parents=True)
++            (unit / "cgroup.events").write_text("populated 1\n")
++            (unit / "cgroup.procs").write_text("101\n")
++            (unit / "workers/cgroup.procs").write_text("102\n103\n")
++            (unit / "memory.stat").write_text("anon 100\nfile_mapped 200\nshmem 190\n")
++            (unit / "memory.current").write_text("350")
++            (unit / "cpu.stat").write_text("usage_usec 1000\n")
++            with patch("app.time.monotonic", side_effect=[1, 3, 3.1, 5]):
++                self.assertIsNone(sample.sample()["cpu_used"])
++                (unit / "cpu.stat").write_text("usage_usec 3001000\n")
++                data = sample.sample()
++                self.assertEqual(data["cpu_used"], 1.5)
++                self.assertEqual(data["ram_bytes"], 300)
++                self.assertEqual(data["ram_total_bytes"], 2097152)
++                self.assertEqual(data["processes"], 3)
++                self.assertEqual(sample.sample()["cpu_used"], 1.5)
++                (unit / "cpu.stat").write_text("usage_usec 0\n")
++                self.assertIsNone(sample.sample()["cpu_used"])
++            (unit / "memory.stat").write_text("")
++            self.assertFalse(sample.sample()["ok"])
++            (unit / "cgroup.events").write_text("populated 0\n")
++            self.assertEqual(sample.sample()["ram_bytes"], 0)
