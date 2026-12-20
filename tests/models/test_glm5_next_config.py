@@ -346,16 +346,21 @@ def test_ingest_global_reciprocal():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_kda_fused_projections_cut_like_their_parts(tp):
+def test_kda_fused_projections_cut_like_their_parts(tp, monkeypatch):
     """--tp cuts KDA's fused in_proj and conv1d segment by segment: the cut equals each checkpoint projection cut on its own
     (by head, or whole for f_a / g_a) and fused, and the op splits it back into those projections."""
     from itertools import islice
     from types import SimpleNamespace
 
     import torch
-    from freetoken.distributed import ParallelGroup, parallel_state, shard_weights
+    from freetoken.distributed import DistributedInfo, ParallelGroup, info, parallel_state
     from freetoken.models.glm5_next.config import validate_parallel
-    from freetoken.models.glm5_next.kda import KDA_CONV, KDA_IN_PROJ, Glm5NextKDA
+    from freetoken.models.glm5_next.kda import Glm5NextKDA
+
+    KDA_IN_PROJ = [(f"{name}_proj", "proj", True) for name in "qkv"] + [
+        ("b_proj", "heads", True), ("f_a_proj", "head_dim", False), ("g_a_proj", "head_dim", False),
+    ]
+    KDA_CONV = [(f"{name}_conv1d", "proj", True) for name in "qkv"]
     from freetoken.models.glm5_next.weight import _CKPT, _iter_kda_layer
 
     heads, head_dim, hidden, kernel = 8, 4, 16, 4
@@ -371,7 +376,6 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
         for i, (name, kind, _) in enumerate(KDA_CONV)
     }
     tensors = {f"{src}.{name}.weight": t for name, t in {**parts, **convs}.items()}
-    (in_proj_name, in_proj), (conv_name, conv) = islice(_iter_kda_layer(SimpleNamespace(get=tensors.__getitem__), 0), 2)
 
     args = SimpleNamespace(
         num_heads=8, linear_num_heads=heads, linear_head_dim=head_dim, hidden_size=hidden,
@@ -379,7 +383,6 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
     )
     model_config = SimpleNamespace(glm5_args=args, moe_intermediate_size=64, n_shared_experts=1, intermediate_size=64, vocab_size=64)
     prefix = "model.layers.0.self_attn."
-    assert in_proj_name.startswith(prefix) and conv_name.startswith(prefix)
     for rank in range(tp):
         group = ParallelGroup(rank, tp)
         validate_parallel(group, model_config)
@@ -387,14 +390,17 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
         def mine(t, split):
             return t.chunk(tp)[rank] if split else t
 
+        monkeypatch.setattr(info, "_TP_INFO", DistributedInfo(rank, tp))
         with parallel_state(tp=group):
             op = Glm5NextKDA(SimpleNamespace(glm5_args=args, quant=None), layer_id=0)
-        sharded = dict(shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)], group))
-        cut = sharded["in_proj.weight"]
-        assert sum(op._in_proj_split) == cut.shape[0]
-        for piece, (name, _, split) in zip(cut.split(op._in_proj_split), KDA_IN_PROJ):
+            sharded = dict(islice(_iter_kda_layer(SimpleNamespace(get=tensors.__getitem__), 0), 3))
+        cut = sharded[prefix + "in_proj.weight"]
+        sizes = [op.proj_size] * 3 + [op.num_heads]
+        assert sum(sizes) == cut.shape[0]
+        fused = [*cut.split(sizes), *sharded[prefix + "in_proj_fg.weight"].chunk(2)]
+        for piece, (name, _, split) in zip(fused, KDA_IN_PROJ, strict=True):
             assert torch.equal(piece, mine(parts[name], split).to(piece.dtype)), (rank, name)
-        conv_cut = sharded["conv1d.weight"]
-        assert op._stream_split[0] == op.conv_dim == conv_cut.shape[0]
-        for piece, (name, _, split) in zip(conv_cut.split(op.proj_size), KDA_CONV):
+        conv_cut = sharded[prefix + "conv1d.weight"]
+        assert op.conv_dim == conv_cut.shape[0]
+        for piece, (name, _, split) in zip(conv_cut.split(op.proj_size), KDA_CONV, strict=True):
             assert torch.equal(piece, mine(convs[name], split).to(piece.dtype)), (rank, name)

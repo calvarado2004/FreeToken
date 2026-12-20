@@ -24,6 +24,9 @@ def profile(name):
     print(f"Environment=FREETOKEN_SYSTEMD_UNIT={unit}")
     # Both hybrid profiles read version 6 rows from benchbw/<GPU UUID>.json.
     print("UnsetEnvironment=FREETOKEN_BENCHBW_PATH")
+    if name == "glm53-mtp":
+        # Keep the existing KV floor. Let auto-sizing spend the extra VRAM on expert slots.
+        print("Environment=MEMORY_RATIO=0.93")
     for key in ("ExecStart", "ExecStartPost"):
         commands = [line for line in lines if line.startswith(key + "=")]
         if commands:

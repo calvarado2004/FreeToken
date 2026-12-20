@@ -739,9 +739,17 @@ class Glm5NextForCausalLM(BaseLLMModel):
         if self._mtp_check_left > 0:
             self._mtp_check_left -= 1
             with self._rows(batch, start, lo, hi):
-                ref = self._mtp_rows(tokens, batch.positions, hidden)
+                # A later span-1 replay overwrites the previous graph output
+                # passed as hidden. Replay and reference must use identical inputs.
+                ref = self._mtp_rows(buf["tokens"][:span], batch.positions, buf["hidden"][:span])
+                ref_logits = self.full_logits(ref[span - 1 : span])
             err = (ref.float() - out[:span].float()).abs().max().item() / (ref.float().abs().max().item() + 1e-8)
-            logger.info_rank0(f"MTP graph check: span={span} start={start + lo} rel_err={err:.2e}")
+            logit_err = (ref_logits.float() - logits.float()).abs().max() / (ref_logits.float().abs().max() + 1e-8)
+            top1 = torch.equal(ref_logits.argmax(-1), logits.argmax(-1))
+            logger.info_rank0(
+                f"MTP graph check: span={span} start={start + lo} rel_err={err:.2e} "
+                f"logit_rel_err={logit_err.item():.2e} top1_match={top1}"
+            )
         return out[:span], logits
 
     def _seed(self, req, position: int, row_hidden: torch.Tensor, logits: torch.Tensor) -> None:

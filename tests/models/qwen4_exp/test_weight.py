@@ -1016,8 +1016,8 @@ def test_gguf_tokenizer_matches_the_compat_tokenizer_json():
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank):
-    from freetoken.distributed import ParallelGroup, collect_shard_specs, parallel_state
+def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank, monkeypatch):
+    from freetoken.distributed import DistributedInfo, ParallelGroup, info, parallel_state
     from freetoken.engine.config import EngineConfig
     from freetoken.engine.engine import _validate_parallel
     from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
@@ -1025,25 +1025,26 @@ def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank):
     from freetoken.models.qwen4_exp.model import build_linear_mixer
 
     folder, raw = checkpoint_nvfp4
+    monkeypatch.setattr(info, "_TP_INFO", DistributedInfo(rank, 2))
     weights = _load(folder, vision=False)
     tp = ParallelGroup(rank, 2)
     config = EngineConfig(model_path=folder, tp_info=tp, dtype=torch.bfloat16,
                           mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
-    assert _validate_parallel(config, tp)
+    assert not _validate_parallel(config, tp)  # the checkpoint reader cuts each segment before fusion
     gdn_key = "model.layers.0.linear_attn"
     qsa_key = "model.layers.1.self_attn"
     with parallel_state(tp=tp), torch.device("meta"):
         gdn = build_linear_mixer(config.model_config, 0, gdn_key)
         qsa = Qwen4ExpAttention(config.model_config, 1, prefix=qsa_key)
-    gdn_spec = collect_shard_specs(gdn)["in_proj.weight"]
-    qsa_spec = collect_shard_specs(qsa)["qkv_proj.weight"]
+    assert weights[f"{gdn_key}.in_proj.weight"].shape == gdn.state_dict()["in_proj.weight"].shape
+    assert weights[f"{qsa_key}.qkv_proj.weight"].shape == qsa.state_dict()["qkv_proj.weight"].shape
     raw_gdn = "model.language_model.layers.0.linear_attn"
     qkv = raw[f"{raw_gdn}.in_proj_qkv.weight"]
     parts = [*qkv.split([KH * HD, KH * HD, VH * HD]), *(raw[f"{raw_gdn}.in_proj_{p}.weight"] for p in ("z", "b", "a"))]
-    assert torch.equal(gdn_spec.slice(weights[f"{gdn_key}.in_proj.weight"], rank, 2),
+    assert torch.equal(weights[f"{gdn_key}.in_proj.weight"],
                        torch.cat([part.chunk(2)[rank] for part in parts]))
     raw_qsa = "model.language_model.layers.1.self_attn"
     qg, k, v = (raw[f"{raw_qsa}.{p}_proj.weight"] for p in ("q", "k", "v"))
-    assert torch.equal(qsa_spec.slice(weights[f"{qsa_key}.qkv_proj.weight"], rank, 2),
+    assert torch.equal(weights[f"{qsa_key}.qkv_proj.weight"],
                        torch.cat([part.chunk(2)[rank] for part in (qg, k, v)]))
 
