@@ -234,9 +234,20 @@ class NemoChonkForCausalLM(BaseLLMModel):
             # All causal keys participate. A single FP32 softmax avoids split-K reductions
             # changing the route of a later expert when the prefill chunk size changes.
             rows = table[0].long()
-            scores = (q.float() @ keys_kv[rows].float().T) * (256 ** -0.5)
-            scores.masked_fill_(indices[:, None, :] < 0, -torch.inf)
-            y = (scores.softmax(-1) @ values_kv[rows].float()).to(x.dtype)
+            keys_fp, values_fp = keys_kv[rows].float(), values_kv[rows].float()
+            if ctx is not None and ctx.batch.phase == "verify":
+                # Softmax with a masked tail can select a different reduction tree.
+                # Match the exact prefix length of each ordinary decode step.
+                outputs = []
+                for i in range(len(x)):
+                    length = start + i + 1
+                    scores = (q[i:i + 1].float() @ keys_fp[:length].T) * (256 ** -0.5)
+                    outputs.append(scores.softmax(-1) @ values_fp[:length])
+                y = torch.cat(outputs).to(x.dtype)
+            else:
+                scores = (q.float() @ keys_fp.T) * (256 ** -0.5)
+                scores.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+                y = (scores.softmax(-1) @ values_fp).to(x.dtype)
         else:
             y = qsa_sparse_paged_attention(
                 q, keys_kv.view(-1, 1, 1, 256), values_kv.view(-1, 1, 1, 256),
@@ -271,7 +282,9 @@ class NemoChonkForCausalLM(BaseLLMModel):
         return self.tp.all_reduce(x.float())
 
     def logits(self, hidden):
-        local = torch.mm(hidden, self.weight("output.weight").T, out_dtype=torch.float32)
+        weight = self.weight("output.weight").T
+        local = torch.mm(F.pad(hidden, (0, 0, 0, 4 - len(hidden))), weight,
+                         out_dtype=torch.float32)[:len(hidden)]
         # NCCL concatenates in rank-major order. Each verify row has its own vocabulary.
         parts = self.tp.all_gather(local).view(self.tp.size, len(hidden), -1)
         return parts.transpose(0, 1).reshape(len(hidden), -1)
