@@ -18,6 +18,12 @@ def profile(name):
     original = next(line.split("=", 1)[1] for line in lines if line.startswith("WorkingDirectory="))
     if original != str(root.parent / name):
         raise ValueError(f"Unexpected original working directory {original}")
+    conditions = [line for line in lines if line.startswith("Condition")]
+    if conditions:
+        print("[Unit]")
+        print("ConditionPathExists=")
+        for condition in conditions:
+            print(condition.replace(original + "/", str(root) + "/"))
     print("[Service]")
     print(f"WorkingDirectory={root}")
     print(f"Environment=FT_DIR={root}")
@@ -27,6 +33,7 @@ def profile(name):
     if name == "glm53-mtp":
         # Keep the existing KV floor. Let auto-sizing spend the extra VRAM on expert slots.
         print("Environment=MEMORY_RATIO=0.93")
+        print("Environment=FREETOKEN_GLM_MTP_GRAPH_MOE=1")
     for key in ("ExecStart", "ExecStartPost"):
         commands = [line for line in lines if line.startswith(key + "=")]
         if commands:

@@ -2,7 +2,30 @@
 +++ b/app.py
 @@ -100,0 +101 @@
 +FREETOKEN_NANO_SERVICE = "freetoken-nemochonk-nano.service"
-@@ -131,0 +133,11 @@
+@@ -107,7 +108,3 @@
+-            "GLM-5.3-Flash NVFP4 on FreeToken with the checkpoint's MTP layer as a "
+-            "speculative drafter: up to 4 drafts per block, verify width picked "
+-            "per block, verify and draft steps replayed as CUDA graphs. Production "
+-            "GLM card (wip/glm53-mtp branch); output is identical to plain "
+-            "decode, speed depends on how predictable the text is. DFlash2 was "
+-            "tested 2026-12-06 (exp/glm53-dflash2): better drafts, but slower "
+-            "until its verify runs as CUDA graphs."
++            "Up to four MTP drafts per block with CUDA graph verification. "
++            "The four A4000s reserve KV for 131,072 tokens and use the remaining budget for NVFP4 expert slots. "
++            "Each GPU uses its own bandwidth measurements to split misses between PCIe and NUMA-local CPU workers."
+@@ -121,9 +118,2 @@
+-            "Qwen4-35B-A3B (256 experts, 3B active, Gated DeltaNet + sparse "
+-            "attention) on the FreeToken hybrid CPU+GPU engine at TP 4 over the "
+-            "four A4000s: heads, shared expert and every expert's FP8 block-quantized "
+-            "intermediate split per rank (experts made in-house); misses fetched "
+-            "over PCIe or run by each rank's NUMA-local CPU executor; images through the head-sharded vision tower. "
+-            "614,400-token context (600K): the KV each rank reserves. MTP drafting on: ~108 tok/s chat, ~142 code for one stream. "
+-            "The 41 GB n-gram table is read "
+-            "from NVMe per request, so it costs no VRAM. Test build from the "
+-            "exp/qwen4-lenovo-prodv2 branch."
++            "614,400-token context with MTP and vision. The four A4000s split the attention heads and FP8 experts. "
++            "NUMA-local workers handle cache misses alongside GPU fetches. The 41 GB n-gram table stays on NVMe."
+@@ -131,0 +122,11 @@
 +    ),
 +    "freetoken-nemochonk-nano": Profile(
 +        key="freetoken-nemochonk-nano",
@@ -14,7 +37,7 @@
 +            "Low, high or max reasoning effort. Images and tools are unavailable."
 +        ),
 +        service=FREETOKEN_NANO_SERVICE,
-@@ -569,0 +582,69 @@
+@@ -569,0 +571,69 @@
 +class FreeTokenResources:
 +    """Sample only populated switcher units. Linux cgroup v2 includes their descendants."""
 +
@@ -84,12 +107,12 @@
 +resources = FreeTokenResources()
 +
 +
-@@ -572 +653 @@
+@@ -572 +642 @@
 -    return {**data, "host": HOSTNAME}
 +    return {**data, "host": HOSTNAME, "freetoken": resources.sample()}
-@@ -718,0 +800 @@
+@@ -718,0 +789 @@
 +    "mistral-5-nano.gif": "image/gif",
-@@ -1173,2 +1255,7 @@
+@@ -1173,2 +1244,7 @@
 -    if speculative and window is None:
 -        window = freetoken_spec_window(None, (0.0, speculative))
 +    # Rates still decay to zero when idle. Keep a meaningful, labelled
@@ -99,31 +122,31 @@
 +        ratios = freetoken_spec_window(None, (0.0, speculative))
 +        if window is None:
 +            window = ratios
-@@ -1180,0 +1268 @@
+@@ -1180,0 +1257 @@
 +        "spec_since_start": bool(ratios and ratios["blocks"] and ratios["window_seconds"] is None),
-@@ -1189 +1277 @@
+@@ -1189 +1266 @@
 -            "tokens_per_step": window["mean_acceptance_length"] if window else None,
 +            "tokens_per_step": ratios["mean_acceptance_length"] if ratios else None,
-@@ -1192,3 +1280,3 @@
+@@ -1192,3 +1269,3 @@
 -            "acceptance_rate": window["acceptance_rate"] if window else None,
 -            "mean_acceptance_length": window["mean_acceptance_length"] if window else None,
 -            "per_position": window["per_position"] if window else [],
 +            "acceptance_rate": ratios["acceptance_rate"] if ratios else None,
 +            "mean_acceptance_length": ratios["mean_acceptance_length"] if ratios else None,
 +            "per_position": ratios["per_position"] if ratios else [],
-@@ -1206,0 +1295,2 @@
+@@ -1206,0 +1284,2 @@
 +            "kv_used_pages": used_pages if total_pages else None,
 +            "kv_total_pages": total_pages or None,
-@@ -1229,0 +1320 @@
+@@ -1229,0 +1309 @@
 +        self._instance = None
-@@ -1245,0 +1337,4 @@
+@@ -1245,0 +1326,4 @@
 +        instance = (stats.get("instance_id"), (stats.get("model") or {}).get("id"))
 +        if instance != self._instance:
 +            self._spec = []
 +            self._instance = instance
-@@ -3326,0 +3422 @@
+@@ -3326,0 +3411 @@
 +    "nemochonk": {"temperature": 1.0, "top_p": 1.0},
-@@ -3995,0 +4092,29 @@
+@@ -3995,0 +4081,29 @@
 +    #profile-cards .card-inner {
 +      display: flex;
 +      flex-direction: column;
@@ -153,13 +176,13 @@
 +      #profile-cards .row { display: grid; align-items: center; }
 +    }
 +
-@@ -4394 +4519 @@
+@@ -4394 +4508 @@
 -      grid-template-columns: repeat(3, minmax(0, 1fr));
 +      grid-template-columns: repeat(5, minmax(0, 1fr));
-@@ -4398 +4523 @@
+@@ -4398 +4512 @@
 -    @media (max-width: 1080px) {
 +    @media (max-width: 1060px) {
-@@ -4400,3 +4525,10 @@
+@@ -4400,3 +4514,10 @@
 -    }
 -
 -    @media (max-width: 620px) {
@@ -173,13 +196,13 @@
 +      .gauge-grid .gauge svg { max-width: 130px; }
 +    }
 +    @media (max-width: 374px) {
-@@ -4457 +4589,2 @@
+@@ -4457 +4578,2 @@
 -      font: 900 19px ui-sans-serif, system-ui, sans-serif;
 +      font: 900 16px ui-sans-serif, system-ui, sans-serif;
 +      font-variant-numeric: tabular-nums;
-@@ -4471,0 +4605 @@
+@@ -4471,0 +4594 @@
 +    .gauge-value-arc[stroke-dasharray="0.00 100"] { stroke-linecap: butt; }
-@@ -4524,0 +4659,11 @@
+@@ -4524,0 +4648,11 @@
 +    }
 +
 +    #host-gauges {
@@ -191,13 +214,13 @@
 +    @media (max-width: 520px) {
 +      #host-gauges .gauge { padding-inline: 4px; }
 +      #host-gauges .gauge-title { font-size: 10px; }
-@@ -4748 +4893 @@
+@@ -4748 +4882 @@
 -          stops the other one first.
 +          stops the current profile first.
-@@ -4763 +4908 @@
+@@ -4763 +4897 @@
 -            2 FreeToken profiles — both bind :8081, so only one may be active at a time
 +            Loading FreeToken profiles…
-@@ -4860,0 +5006,11 @@
+@@ -4860,0 +4995,11 @@
 +    </section>
 +
 +    <section class="gpu-panel">
@@ -209,9 +232,9 @@
 +      </div>
 +      <div id="host-gauges"></div>
 +      <div id="host-memory" class="gpu-meta"></div>
-@@ -4984,0 +5141 @@
+@@ -4984,0 +5130 @@
 +      if (name.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
-@@ -5143,0 +5301,30 @@
+@@ -5143,0 +5290,30 @@
 +    const hostGauges = [
 +      {key: "ft-cpu", title: "FreeToken CPU", sub: "Logical CPUs", unit: "PERCENT",
 +       min: 0, max: 100, color: "var(--violet)", format: v => v > 0 && v < .1 ? "<0.1" : v.toFixed(1)},
@@ -242,33 +265,33 @@
 +        : "";
 +    }
 +
-@@ -5145,0 +5333 @@
+@@ -5145,0 +5322 @@
 +      renderResources(gpuInfo && gpuInfo.freetoken);
-@@ -5217,0 +5406 @@
+@@ -5217,0 +5395 @@
 +      const icon = modelIconSrc(profile.key);
-@@ -5240,0 +5430 @@
+@@ -5240,0 +5419 @@
 +            ${icon ? `<img class="profile-icon" src="${icon}" alt="" width="116" height="116"/>` : ""}
-@@ -5273,0 +5464,2 @@
+@@ -5273,0 +5453,2 @@
 +      document.getElementById("profiles-note").textContent =
 +        `${data.profiles.length} FreeToken profiles · One active at a time on port 8081`;
-@@ -5571 +5763 @@
+@@ -5571 +5752 @@
 -        format: v => v.toFixed(1),
 +        format: v => v > 0 && v < 0.1 ? "<0.1" : v.toFixed(1),
-@@ -5585 +5777 @@
+@@ -5585 +5766 @@
 -        sub: "SM occupancy",
 +        sub: "GPU busy time",
-@@ -5815 +6007 @@
+@@ -5815 +5996 @@
 -        ["Drafts verified", fmtInt(spec.drafts)],
 +        ["Blocks verified", fmtInt(spec.drafts)],
-@@ -5830,0 +6023 @@
+@@ -5830,0 +6012 @@
 +      document.querySelector("#gauge-kv .gauge-sub").textContent = "paged pool in use";
-@@ -5850,3 +6043,2 @@
+@@ -5850,3 +6032,2 @@
 -      if (isNum(data.spec_positions) && data.spec_positions > 0) {
 -        lengthSpec.max = 1 + data.spec_positions;
 -      }
 +      lengthSpec.max = isNum(data.spec_positions) && data.spec_positions > 0
 +        ? 1 + data.spec_positions : 6;
-@@ -5860,3 +6052,4 @@
+@@ -5860,3 +6041,4 @@
 -      perfNote.textContent = isNum(data.spec_window_seconds)
 -        ? `${model} · live engine counters · MTP over ${fmtNum(data.spec_window_seconds, 1)} s · /v1/stats`
 -        : `${model} · live engine counters · /v1/stats`;
@@ -276,13 +299,13 @@
 +        : isNum(data.spec_window_seconds) ? `MTP over ${fmtNum(data.spec_window_seconds, 1)} s`
 +        : "Awaiting MTP data";
 +      perfNote.textContent = `${model} · Live rates · ${scope} · /v1/stats`;
-@@ -5864,0 +6058,5 @@
+@@ -5864,0 +6047,5 @@
 +      const kv = data.instant || {};
 +      document.querySelector("#gauge-kv .gauge-sub").textContent =
 +        isNum(kv.kv_used_pages) && kv.kv_total_pages
 +          ? `${fmtInt(kv.kv_used_pages)} / ${fmtInt(kv.kv_total_pages)} pages`
 +          : "paged pool in use";
-@@ -8378,0 +8577 @@
+@@ -8378,0 +8566 @@
 +      if (value.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
 --- a/test_app.py
 +++ b/test_app.py

@@ -129,3 +129,26 @@ def test_mtp_weights_match_the_rank_model(tmp_path, tp):
     declared = {k: tuple(v.shape) for k, v in model.state_dict().items() if k.startswith("mtp_layers.") and ".mlp.experts." not in k}
     loaded = {k: tuple(v.shape) for k, v in iter_weights(str(tmp_path), torch.device("cpu"), include_moe_experts=False, include_non_moe=True, include_vision=False) if k.startswith("mtp_layers.")}
     assert loaded == declared
+
+
+def test_spawned_worker_enables_mtp_before_parallel_validation(monkeypatch):
+    """A spawned worker unpickles the config without invoking its post-init."""
+    from types import SimpleNamespace
+
+    from freetoken.engine import engine
+    from freetoken.models.glm5_next import args
+
+    class Validated(Exception):
+        pass
+
+    def validate(cfg, tp):
+        assert args.mtp_enabled()
+        raise Validated
+
+    monkeypatch.setattr(args, "_MTP_ENABLED", False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(engine, "set_parallel_state", lambda state: None)
+    monkeypatch.setattr(engine, "_validate_parallel", validate)
+    config = SimpleNamespace(speculative_mtp=True, tp_info=SimpleNamespace(rank=0, size=4))
+    with pytest.raises(Validated):
+        engine.Engine(config)

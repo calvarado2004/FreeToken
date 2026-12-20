@@ -51,6 +51,6 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp, monkeypatch):
         assert set(cut["attn_sink"].int().tolist()) == heads
         assert {h for g in groups for h in range(g * heads_per_group, (g + 1) * heads_per_group)} == heads
         assert set(cut["wo_b.weight"][0].int().tolist()) == groups
-        assert len(heads) == a.n_heads // tp == attn.n_local_heads
+        assert len(heads) == a.n_heads // tp == attn.n_heads
         seen |= heads
     assert seen == set(range(a.n_heads))

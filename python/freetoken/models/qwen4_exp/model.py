@@ -264,7 +264,10 @@ class Qwen4ExpForConditionalGeneration(QwenVLVisionMixin, Qwen4ExpForCausalLM):
         super().__init__(config)
         if config.is_multimodal:
             assert not config.vision_config.deepstack_visual_indexes, "Qwen3.8 consumes no DeepStack features"
-            self.visual = Qwen3VLVisionModel(config.vision_config, quant_config=config.quant, prefix="visual")
+            from freetoken.distributed import get_parallel
+
+            # The Qwen4 checkpoint reader splits the tower by head on the same TP group.
+            self.visual = Qwen3VLVisionModel(config.vision_config, group=get_parallel().tp, quant_config=config.quant, prefix="visual")
 
 
 __all__ = [
