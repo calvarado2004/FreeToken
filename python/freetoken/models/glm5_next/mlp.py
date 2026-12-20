@@ -15,6 +15,21 @@ from freetoken.utils import nvtx_annotate
 from freetoken.layers import LinearColParallelMerged, LinearReplicated, LinearRowParallel
 
 
+class GlmRowParallel(LinearRowParallel):
+    """Reduce unquantized BF16 shards before rounding the complete projection."""
+
+    def __init__(self, *args, quant_config=None, **kwargs):
+        super().__init__(*args, quant_config=quant_config, **kwargs)
+        self._wide = quant_config is None and self._group.size > 1 and self.bias is None
+
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
+        if (self._wide and reduce and getattr(self, "reduce_results", True)
+                and x.is_cuda and x.ndim == 2 and x.dtype == self.weight.dtype == torch.bfloat16):
+            partial = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+            return self._group.all_reduce(partial).to(x.dtype)
+        return super().forward(x, reduce=reduce)
+
+
 class Glm5NextGatedMLP(BaseOP):
     def __init__(
         self,
@@ -33,7 +48,7 @@ class Glm5NextGatedMLP(BaseOP):
         if tensor_parallel:
             self.gate_proj = LinearColParallelMerged(hidden_size, [intermediate_size], prefix=f"{prefix}.gate_proj", **kw)
             self.up_proj = LinearColParallelMerged(hidden_size, [intermediate_size], prefix=f"{prefix}.up_proj", **kw)
-            self.down_proj = LinearRowParallel(intermediate_size, hidden_size, prefix=f"{prefix}.down_proj", **kw)
+            self.down_proj = GlmRowParallel(intermediate_size, hidden_size, prefix=f"{prefix}.down_proj", **kw)
         else:
             self.gate_proj = LinearReplicated(hidden_size, intermediate_size, prefix=f"{prefix}.gate_proj", **kw)
             self.up_proj = LinearReplicated(hidden_size, intermediate_size, prefix=f"{prefix}.up_proj", **kw)

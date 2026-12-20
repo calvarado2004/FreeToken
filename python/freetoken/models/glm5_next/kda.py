@@ -27,9 +27,10 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from freetoken.core import get_global_ctx
+from .mlp import GlmRowParallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.distributed import get_tp_info
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated, LinearRowParallel
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated
 from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
@@ -103,7 +104,7 @@ class Glm5NextKDA(BaseOP):
         self.A_log = torch.empty(h, dtype=torch.float32)
         self.dt_bias = torch.empty(p, dtype=torch.float32)
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
-        self.o_proj = LinearRowParallel(full_p, args.hidden_size, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.o_proj")
+        self.o_proj = GlmRowParallel(full_p, args.hidden_size, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.o_proj")
 
     def _conv_weight(self) -> torch.Tensor:
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel]
