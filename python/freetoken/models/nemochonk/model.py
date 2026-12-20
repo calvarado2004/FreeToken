@@ -266,23 +266,25 @@ class NemoChonkForCausalLM(BaseLLMModel):
         # The paged cache writer takes one flat row per token, even for a single KV head.
         k = self.linear(x, p + "wk")
         v = self.linear(x, p + "wv")
+        # PAGE_TABLE_WIDTH is a Triton constexpr. Keep the allocation width
+        # fixed across steps. Only causal indices below end reach the kernel.
         if pool is not None:
             keys_kv[start:end], values_kv[start:end] = k, v
-            table = pool.positions[:, :end]
+            table = pool.positions
         elif ctx is None:
             keys_kv, values_kv, positions = self._draft_kv
             keys_kv[start:end], values_kv[start:end] = k, v
-            table = positions[:, :end]
+            table = positions
         else:
             pool, batch = ctx.kv_cache, ctx.batch
             pool.store_kv(k, v, batch.out_loc, slot)
-            table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
+            table = ctx.page_table[batch.reqs[0].table_idx].view(1, -1)
             keys_kv = pool.k_cache(slot).view(-1, 256)
             values_kv = pool.v_cache(slot).view(-1, 256)
         if end <= self.config.index_topk:
             # All causal keys participate. A single FP32 softmax avoids split-K reductions
             # changing the route of a later expert when the prefill chunk size changes.
-            rows = table[0].long()
+            rows = table[0, :end].long()
             keys_fp, values_fp = keys_kv[rows].float(), values_kv[rows].float()
             if ctx is not None and 1 < len(x) <= 32:
                 # Softmax with a masked tail can select a different reduction tree.
