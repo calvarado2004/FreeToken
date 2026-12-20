@@ -115,7 +115,7 @@ def mxfp4_splitk_reduce_kernel(
         )
     if HAS_EXPERT_WTS:
         acc *= ewt
-    tl.store(out_ptr + pid_e * N + offs_n, acc.to(tl.bfloat16), mask=mask_n)
+    tl.store(out_ptr + pid_e * N + offs_n, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
 @triton.jit

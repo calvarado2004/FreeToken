@@ -129,15 +129,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
     def weight(self, name):
         return getattr(self, name.replace(".", "_"))
 
-    def linear(self, x, name, *, router=False):
-        # Short chunks and single-token GEMVs can use different reduction orders. Keep
-        # one GEMM shape here so small rounding differences don't change expert choices.
-        count = x.size(0)
-        rows = F.pad(x, (0, 0, 0, 32 - count)) if count < 32 else x
+    def linear(self, x, name, *, fp32=False):
         weight = self.weight(name + ".weight")
-        if router:
-            return torch.mm(rows, weight.T, out_dtype=torch.float32)[:count]
-        return F.linear(rows, weight)[:count]
+        if fp32:
+            return torch.mm(x, weight.T, out_dtype=torch.float32)
+        return F.linear(x, weight)
 
     def read(self, streams, prefix, role):
         if role == "shortcut_moe":
@@ -191,7 +187,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         gated = y[0, 2::3].float() * F.silu(gate.float())
         norm = self.weight(p + "o_norm.weight").view(heads, 64)
         out = rms(gated, norm, self.config.rms_norm_eps)
-        return self.tp.all_reduce(self.linear(out.flatten(1), p + "wo"))
+        return self.tp.all_reduce(self.linear(out.flatten(1), p + "wo", fp32=True))
 
     def sparse(self, x, p, slot, start, ctx):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
@@ -232,23 +228,26 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 q, keys_kv.view(-1, 1, 1, 256), values_kv.view(-1, 1, 1, 256),
                 indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
             )
-        return self.tp.all_reduce(self.linear(y.flatten(1), p + "wo"))
+        return self.tp.all_reduce(self.linear(y.flatten(1), p + "wo", fp32=True))
 
-    def dense(self, x, p):
+    def dense_partial(self, x, p):
         clamp = self.config.clamp
         up = self.linear(x, p + "w1")
         hidden = (clamp * torch.tanh(up.float() / clamp)).relu().square().to(x.dtype)
-        return self.tp.all_reduce(self.linear(hidden, p + "w2"))
+        return self.linear(hidden, p + "w2", fp32=True)
 
     def moe(self, x, shortcut, p, bank):
-        logits = self.linear(shortcut, p + "gate", router=True)
+        logits = self.linear(shortcut, p + "gate", fp32=True)
         weights, ids = route(logits, self.weight(p + "router_biases"),
                              self.config.num_experts_per_tok, self.config.routed_scaling_factor)
         z = self.linear(shortcut, p + "routed_expert_down_proj")
-        z = self.experts[bank].routed_forward(z, weights, ids)
+        z = self.experts[bank].routed_forward(z, weights, ids, reduce=False)
+        shared = self.dense_partial(x, p + "shared_experts.")
+        # The two sums are independent. Pack them into one FP32 collective, then apply
+        # the nonlinear latent norm only to the complete 768-wide routed result.
+        z, shared = self.tp.all_reduce(torch.cat((z, shared), dim=1)).split((768, 3072), dim=1)
         z = rms(z, self.weight(p + "routed_expert_norm.weight"), self.config.rms_norm_eps)
-        routed = self.linear(z, p + "routed_expert_up_proj")
-        return routed.float() + self.dense(x, p + "shared_experts.").float()
+        return self.linear(z, p + "routed_expert_up_proj", fp32=True) + shared
 
     def forward(self):
         ctx = get_global_ctx()
@@ -267,7 +266,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         local = ids - self.tp.rank * len(embed)
         valid = (local >= 0) & (local < len(embed))
         x = embed[local.clamp(0, len(embed) - 1)] * valid[:, None]
-        streams = self.tp.all_reduce(x).float().unsqueeze(1).expand(-1, 3, -1)
+        streams = self.tp.all_reduce(x.float()).unsqueeze(1).expand(-1, 3, -1)
         slot = 0
         for block in self.config.blocks:
             p = f"layers.{block.mixer}."
@@ -282,7 +281,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             streams = self.write(streams, y, p, "attention")
             if block.dense is not None:
                 p = f"layers.{block.dense}."
-                y = self.dense(self.read(streams, p, "ffn"), p + "ffn.ffn.")
+                y = self.tp.all_reduce(self.dense_partial(self.read(streams, p, "ffn"), p + "ffn.ffn."))
             elif block.bank is not None:
                 y = self.moe(self.read(streams, p, "ffn"), shortcut, p, block.bank)
             else:
@@ -291,7 +290,4 @@ class NemoChonkForCausalLM(BaseLLMModel):
         self._offset = start + len(ids)
         last = self.read(streams[-1:], "", "final")
         logits = torch.mm(last, self.weight("output.weight").T, out_dtype=torch.float32)
-        # PyNCCL only dispatches 16-bit tensors. All-gather copies bytes without arithmetic,
-        # so transport both halves of each FP32 logit and restore the dtype without rounding.
-        gathered = self.tp.all_gather(logits.view(torch.bfloat16))
-        return gathered.view(torch.float32).view(1, -1)
+        return self.tp.all_gather(logits).view(1, -1)

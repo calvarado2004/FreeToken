@@ -167,16 +167,18 @@ class NanoMxfp4MoEKernel(MoEKernel):
 
         def project(inputs, role):
             weight = view.tensors[role]
+            # Preserve the down projection through the weighted sum and the TP reduction.
+            out = inputs.new_empty((ids.numel(), weight.size(2)), dtype=torch.float32) if role == "down" else None
             return mxfp4_splitk_gemv_triton(
                 inputs, weight, view.tensors[role + "_scale"], None, ids,
-                weight.size(2), inputs.size(1), inputs.stride(0), 8,
+                weight.size(2), inputs.size(1), inputs.stride(0), 8, out=out,
             )
 
         routed = x.expand(ids.numel(), -1) if x.size(0) == 1 else x.repeat_interleave(layer.top_k, dim=0)
         hidden = project(routed, "up")
         clamped = (layer.limit * torch.tanh(hidden.float() / layer.limit)).to(x.dtype)
         out = project(clamped.relu().square(), "down").view(x.size(0), layer.top_k, -1)
-        return (out.float() * topk_weights.unsqueeze(-1)).sum(1).to(x.dtype)
+        return (out * topk_weights.unsqueeze(-1)).sum(1)
 
 
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
