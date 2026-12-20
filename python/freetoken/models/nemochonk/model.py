@@ -136,8 +136,8 @@ class NemoChonkForCausalLM(BaseLLMModel):
     def reduce_rows(self, x):
         # The ring's chunk boundaries can change which rank is summed first
         # for a given channel when the row count changes. Fix the summation
-        # order for short batches with an FP32 gather and local reduction.
-        if self.tp.size == 1 or len(x) > 4:
+        # order through the service's full 128-row prefill window as well.
+        if self.tp.size == 1 or len(x) > 128:
             return self.tp.all_reduce(x)
         return self.tp.all_gather(x).view(self.tp.size, *x.shape).sum(0)
 
@@ -247,7 +247,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             # changing the route of a later expert when the prefill chunk size changes.
             rows = table[0].long()
             keys_fp, values_fp = keys_kv[rows].float(), values_kv[rows].float()
-            if ctx is not None and ctx.batch.phase == "verify":
+            if ctx is not None and 1 < len(x) <= 32:
                 # Softmax with a masked tail can select a different reduction tree.
                 # Match the exact prefix length of each ordinary decode step.
                 outputs = []
