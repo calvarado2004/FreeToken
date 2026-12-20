@@ -47,9 +47,23 @@ def _run(rank, path):
     page[:8192] = torch.arange(8192, dtype=torch.int32, device=engine.device)
     pool = torch.empty((1, 8192), dtype=torch.int32, device=engine.device)
     spec = engine.spec
+    traces = {}
+    if os.getenv("NEMOCHONK_TRACE_ROWS"):
+        write = engine.model.write
+
+        def trace(streams, update, prefix, role):
+            x = write(streams, update, prefix, role)
+            if trace.active:
+                traces.setdefault((trace.uid, prefix, role), []).append((trace.pos, x.clone()))
+            return x
+
+        trace.active = False
+        engine.model.write = trace
 
     def batch_for(req, phase):
         start, end = req.cached_len, req.device_len
+        if os.getenv("NEMOCHONK_TRACE_ROWS"):
+            trace.uid, trace.pos, trace.active = req.uid, start - req.prompt_len, phase != "prefill"
         batch = Batch(reqs=[req], phase=phase, rows_per_req=4 if phase == "verify" else None)
         batch.padded_reqs = batch.reqs
         batch.input_ids = pool[0, start:end].clone()
@@ -112,6 +126,24 @@ def _run(rank, path):
             matched = next((j for j, (x, y) in enumerate(zip(base, mtp)) if x != y), min(len(base), len(mtp)))
             if rank == 0:
                 print(f"NANO_MTP matched greedy prefix {matched}/{len(base)}", flush=True)
+                if traces:
+                    first = []
+                    for (uid, prefix, role), history in traces.items():
+                        if uid != i * 2:
+                            continue
+                        ref = torch.cat([x for _, x in history])
+                        other = torch.empty_like(ref)
+                        for pos, x in traces[uid + 1, prefix, role]:
+                            if pos >= len(ref):
+                                break
+                            dest = other[pos:pos + len(x)]
+                            dest.copy_(x[:len(dest)])
+                        diff = (ref[:matched] - other[:matched]).abs().flatten(1).amax(-1)
+                        nz = (diff > 0).nonzero()
+                        if len(nz):
+                            first.append((int(nz[0, 0]), prefix, role, diff[nz[0, 0]].item(), diff.max().item()))
+                    print(f"NANO_MTP first changed residuals {sorted(first, key=lambda row: row[0])[:6]}")
+            traces.clear()
             assert base == mtp
     finally:
         engine.shutdown()

@@ -129,6 +129,14 @@ class NemoChonkForCausalLM(BaseLLMModel):
     def weight(self, name):
         return getattr(self, name.replace(".", "_"))
 
+    def reduce_rows(self, x):
+        # The ring's chunk boundaries can change which rank is summed first
+        # for a given channel when the row count changes. Fix the summation
+        # order for short batches with an FP32 gather and local reduction.
+        if self.tp.size == 1 or len(x) > 4:
+            return self.tp.all_reduce(x)
+        return self.tp.all_gather(x).view(self.tp.size, *x.shape).sum(0)
+
     def linear(self, x, name, *, fp32=False):
         # Keep single-row decode and multi-row verification on the same GEMM shape.
         count = len(x)
@@ -197,7 +205,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         gated = y[0, 2::3].float() * F.silu(gate.float())
         norm = self.weight(p + "o_norm.weight").view(heads, 64)
         out = rms(gated, norm, self.config.rms_norm_eps)
-        return self.tp.all_reduce(self.linear(out.flatten(1), p + "wo", fp32=True))
+        return self.reduce_rows(self.linear(out.flatten(1), p + "wo", fp32=True))
 
     def sparse(self, x, p, slot, start, ctx):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
@@ -253,7 +261,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 q, keys_kv.view(-1, 1, 1, 256), values_kv.view(-1, 1, 1, 256),
                 indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
             )
-        return self.tp.all_reduce(self.linear(y.flatten(1), p + "wo", fp32=True))
+        return self.reduce_rows(self.linear(y.flatten(1), p + "wo", fp32=True))
 
     def dense_partial(self, x, p):
         clamp = self.config.clamp
@@ -270,7 +278,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         shared = self.dense_partial(x, p + "shared_experts.")
         # The two sums are independent. Pack them into one FP32 collective, then apply
         # the nonlinear latent norm only to the complete 768-wide routed result.
-        z, shared = self.tp.all_reduce(torch.cat((z, shared), dim=1)).split((768, 3072), dim=1)
+        z, shared = self.reduce_rows(torch.cat((z, shared), dim=1)).split((768, 3072), dim=1)
         z = rms(z, self.weight(p + "routed_expert_norm.weight"), self.config.rms_norm_eps)
         return self.linear(z, p + "routed_expert_up_proj", fp32=True) + shared
 
@@ -329,7 +337,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             streams = self.write(streams, y, p, "attention")
             if block.dense is not None:
                 p = f"layers.{block.dense}."
-                y = self.tp.all_reduce(self.dense_partial(self.read(streams, p, "ffn"), p + "ffn.ffn."))
+                y = self.reduce_rows(self.dense_partial(self.read(streams, p, "ffn"), p + "ffn.ffn."))
             elif block.bank is not None:
                 y = self.moe(self.read(streams, p, "ffn"), shortcut, p, block.bank)
             else:
