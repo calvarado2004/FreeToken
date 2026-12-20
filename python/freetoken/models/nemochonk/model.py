@@ -1,0 +1,276 @@
+"""Single-stream Nano text decoder. The scheduler owns the paged KV and expert pools."""
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from freetoken.core import get_global_ctx
+from freetoken.distributed import ShardSpec, get_parallel
+from freetoken.layers import make_moe_layer
+from freetoken.models.blocks import BaseLLMModel
+
+from .config import NanoConfig
+
+
+def route(logits, bias, count, scale):
+    scores = logits.float().sigmoid()
+    ids = (scores + bias).topk(count, dim=-1).indices
+    weights = scores.gather(-1, ids)
+    return weights / weights.sum(-1, keepdim=True) * scale, ids.int()
+
+
+def sparse_indices(q, keys, weights, start, topk):
+    length = keys.size(0)
+    positions = torch.arange(length, device=keys.device)
+    future = positions[None, :] > positions[start:, None]
+    if length <= topk:
+        return positions.expand(len(q), -1).masked_fill(future, -1).int()
+    scores = (q.float() @ keys.float().T).relu_()
+    scores = (scores * weights.float().unsqueeze(-1)).sum(1)
+    values, ids = scores.masked_fill_(future, -torch.inf).topk(topk, sorted=False)
+    return ids.masked_fill_(values.isneginf(), -1).int()
+
+
+def delta_steps(q, k, v, decay, beta):
+    # GDP updates the same state three times per token. Only the first update decays it.
+    t, h, steps, d = k.shape
+    queries = q.new_zeros(t, steps, h, d)
+    queries[:, -1] = q
+    log_g = decay.new_zeros(t, steps, h)
+    log_g[:, 0] = decay
+    return tuple(a.flatten(0, 1).unsqueeze(0).contiguous() for a in
+                 (queries, k.transpose(1, 2), v.transpose(1, 2), log_g, beta.transpose(1, 2)))
+
+
+def rms(x, weight, eps):
+    y = x.float()
+    return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * weight.float()).bfloat16()
+
+
+class NemoChonkForCausalLM(BaseLLMModel):
+    def __init__(self, config: NanoConfig):
+        self.config = config
+        self.tp = get_parallel().tp
+        self.experts = []
+        self._history = {}
+        self._indices = {}
+        self._offset = 0
+        self._uid = None
+        self._param("tok_embeddings.weight", (config.vocab_size, config.hidden_size), 0)
+        self._param("output.weight", (config.vocab_size, config.hidden_size), 0)
+        self._param("norm.weight", (3072,))
+        self._param("wide_residual_readout.read_logit", (3,))
+        for block in config.blocks:
+            prefix = f"layers.{block.mixer}."
+            self._connection(prefix, "attention")
+            self._mixer(prefix + "attention.", block.sparse)
+            if block.dense is not None:
+                dense = f"layers.{block.dense}."
+                self._connection(dense, "ffn")
+                self._ffn(dense + "ffn.ffn.", 12288)
+            if block.bank is not None:
+                self._connection(prefix, "ffn")
+                self._param(prefix + "shortcut_moe_reader.read_logit", (3,))
+                self._param(prefix + "shortcut_moe_pre_norm.weight", (3072,))
+                self._param(prefix + "router_biases", (512,), dtype=torch.float32)
+                self._param(prefix + "gate.weight", (512, 3072))
+                self._param(prefix + "routed_expert_down_proj.weight", (768, 3072))
+                self._param(prefix + "routed_expert_norm.weight", (768,))
+                self._param(prefix + "routed_expert_up_proj.weight", (3072, 768))
+                self._ffn(prefix + "shared_experts.", 4096)
+                expert = make_moe_layer(
+                    config, layer_id=block.bank, hidden_size=768, activation="squared_relu",
+                    limit=config.clamp, quant_config=config.quant, prefix=prefix + "experts",
+                )
+                self.experts.append(expert)
+
+    def _param(self, name, shape, axis=None, dtype=torch.bfloat16):
+        attr = name.replace(".", "_")
+        local = list(shape)
+        if axis is not None:
+            local[axis] //= self.tp.size
+        setattr(self, attr, torch.empty(local, dtype=dtype))
+        if axis is not None:
+            self.register_shard(attr, ShardSpec(axis))
+
+    def _connection(self, prefix, role):
+        self._param(prefix + role + "_norm.weight", (3072,))
+        conn = prefix + role + "_connection."
+        for suffix in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
+            self._param(conn + suffix, (3,))
+
+    def _ffn(self, prefix, width):
+        self._param(prefix + "w1.weight", (width, 3072), 0)
+        self._param(prefix + "w2.weight", (3072, width), 1)
+
+    def _mixer(self, prefix, sparse):
+        if sparse:
+            self._param(prefix + "wq.weight", (4096, 3072), 0)
+            self._param(prefix + "wo.weight", (3072, 4096), 1)
+            for name in ("wk", "wv"):
+                self._param(prefix + name + ".weight", (256, 3072))
+            idx = prefix + "indexer."
+            for name, width in (("wq_b", 512), ("wk", 128), ("weights_proj", 4)):
+                self._param(idx + name + ".weight", (width, 3072))
+            for name, width in (("k_norm", 128), ("q_input_norm", 3072)):
+                self._param(idx + name + ".weight", (width,))
+                self._param(idx + name + ".bias", (width,))
+            return
+        for name, width in (("q", 3072), ("k", 9216), ("v", 4608)):
+            self._param(prefix + "w" + name + ".weight", (width, 3072), 0)
+            self._param(prefix + name + "_conv1d.weight", (width, 4), 0)
+        for name, width in (("wo_gate", 1536), ("w_beta", 72), ("w_decay", 24)):
+            self._param(prefix + name + ".weight", (width, 3072), 0)
+        self._param(prefix + "wo.weight", (3072, 1536), 1)
+        self._param(prefix + "o_norm.weight", (1536,), 0)
+        self._param(prefix + "decay.A_log", (24,), 0)
+        self._param(prefix + "decay.dt_bias", (24,), 0)
+
+    def weight(self, name):
+        return getattr(self, name.replace(".", "_"))
+
+    def linear(self, x, name):
+        return F.linear(x, self.weight(name + ".weight"))
+
+    def read(self, streams, prefix, role):
+        if role == "shortcut_moe":
+            reader, norm = "shortcut_moe_reader", "shortcut_moe_pre_norm"
+        elif role == "final":
+            reader, norm = "wide_residual_readout", "norm"
+        else:
+            reader, norm = role + "_connection.reader", role + "_norm"
+        factors = self.weight(prefix + reader + ".read_logit").float().sigmoid()
+        x = (streams * factors[:, None]).sum(1)
+        return rms(x, self.weight(prefix + norm + ".weight"), self.config.rms_norm_eps)
+
+    def write(self, streams, update, prefix, role):
+        writer = prefix + role + "_connection.writer."
+        retention = 1 - self.config.max_forget * (-self.weight(writer + "discount.retention_logit").float()).sigmoid()
+        write = 2 * self.weight(writer + "write_logit").float().sigmoid()
+        return streams * retention[:, None] + update[:, None, :].float() * write[:, None]
+
+    def gdp(self, x, p):
+        from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
+
+        heads = 24 // self.tp.size
+        history, state = self._history.get(p, ({}, None))
+
+        def conv(name):
+            raw = self.linear(x, p + "w" + name)
+            if name not in history:
+                history[name] = raw.new_zeros(3, raw.size(-1))
+            rows = torch.cat((history[name], raw))
+            history[name] = rows[-3:].clone()
+            weight = self.weight(p + name + "_conv1d.weight")
+            out = (rows.unfold(0, 4, 1).float() * weight.float()).sum(-1)
+            return F.silu(out).to(x.dtype)
+
+        q = conv("q").view(-1, heads, 128)
+        k = conv("k").view(-1, heads, 3, 128)
+        v = conv("v").view(-1, heads, 3, 64)
+        beta = self.linear(x, p + "w_beta").float().view(-1, heads, 3).sigmoid()
+        dt = self.linear(x, p + "w_decay").float() + self.weight(p + "decay.dt_bias")
+        decay = -self.weight(p + "decay.A_log").float().exp() * F.softplus(dt)
+        if state is None:
+            state = x.new_zeros((1, heads, 64, 128), dtype=torch.float32)
+        steps = delta_steps(q, k, v, decay, beta)
+        slots = x.new_zeros((1, steps[0].size(1)), dtype=torch.int32)
+        y, state = fused_recurrent_gated_delta_rule(
+            *steps, initial_state=state, inplace_final_state=True, ssm_state_indices=slots,
+            use_qk_l2norm_in_kernel=True,
+        )
+        self._history[p] = history, state
+        gate = self.linear(x, p + "wo_gate").view(-1, heads, 64)
+        gated = y[0, 2::3].float() * F.silu(gate.float())
+        norm = self.weight(p + "o_norm.weight").view(heads, 64)
+        out = rms(gated, norm, self.config.rms_norm_eps)
+        return self.tp.all_reduce(self.linear(out.flatten(1), p + "wo"))
+
+    def sparse(self, x, p, slot, start, ctx):
+        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+
+        idx = p + "indexer."
+        end = start + len(x)
+
+        def norm(y, name):
+            return F.layer_norm(y, (y.size(-1),), self.weight(idx + name + ".weight"),
+                                self.weight(idx + name + ".bias"), self.config.index_eps)
+
+        if slot not in self._indices:
+            self._indices[slot] = x.new_empty((self.config.rotary_config.max_position, 128))
+        keys = self._indices[slot]
+        keys[start:end] = norm(self.linear(x, idx + "wk"), "k_norm")
+        query = self.linear(norm(x, "q_input_norm"), idx + "wq_b").view(-1, 4, 128)
+        weights = self.linear(x, idx + "weights_proj")
+        indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
+        pool, batch = ctx.kv_cache, ctx.batch
+        q = self.linear(x, p + "wq").view(len(x), -1, 256)
+        k = self.linear(x, p + "wk").view(-1, 1, 256)
+        v = self.linear(x, p + "wv").view(-1, 1, 256)
+        pool.store_kv(k, v, batch.out_loc, slot)
+        table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
+        # The scheduler table addresses individual tokens, even for multi-token allocator pages.
+        y = qsa_sparse_paged_attention(
+            q, pool.k_cache(slot).view(-1, 1, 1, 256), pool.v_cache(slot).view(-1, 1, 1, 256),
+            indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
+        )
+        return self.tp.all_reduce(self.linear(y.flatten(1), p + "wo"))
+
+    def dense(self, x, p):
+        clamp = self.config.clamp
+        up = self.linear(x, p + "w1")
+        hidden = (clamp * torch.tanh(up.float() / clamp)).relu().square().to(x.dtype)
+        return self.tp.all_reduce(self.linear(hidden, p + "w2"))
+
+    def moe(self, x, shortcut, p, bank):
+        logits = F.linear(shortcut.float(), self.weight(p + "gate.weight").float())
+        weights, ids = route(logits, self.weight(p + "router_biases"),
+                             self.config.num_experts_per_tok, self.config.routed_scaling_factor)
+        z = self.linear(shortcut, p + "routed_expert_down_proj")
+        z = self.experts[bank].routed_forward(z, weights, ids)
+        z = rms(z, self.weight(p + "routed_expert_norm.weight"), self.config.rms_norm_eps)
+        routed = self.linear(z, p + "routed_expert_up_proj")
+        return routed.float() + self.dense(x, p + "shared_experts.").float()
+
+    def forward(self):
+        ctx = get_global_ctx()
+        batch = ctx.batch
+        if len(batch.reqs) != 1 or batch.phase == "verify":
+            raise ValueError("Nano supports a single ordinary request")
+        req = batch.reqs[0]
+        start = req.cached_len
+        if start == 0:
+            self._history.clear()
+            self._uid = req.uid
+        elif req.uid != self._uid or start != self._offset:
+            raise RuntimeError("Nano state does not match the request prefix")
+        ids = batch.input_ids.long()
+        embed = self.weight("tok_embeddings.weight")
+        local = ids - self.tp.rank * len(embed)
+        valid = (local >= 0) & (local < len(embed))
+        x = embed[local.clamp(0, len(embed) - 1)] * valid[:, None]
+        streams = self.tp.all_reduce(x).float().unsqueeze(1).expand(-1, 3, -1)
+        slot = 0
+        for block in self.config.blocks:
+            p = f"layers.{block.mixer}."
+            x = self.read(streams, p, "attention")
+            if block.bank is not None:
+                shortcut = self.read(streams, p, "shortcut_moe")
+            if block.sparse:
+                y = self.sparse(x, p + "attention.", slot, start, ctx)
+                slot += 1
+            else:
+                y = self.gdp(x, p + "attention.")
+            streams = self.write(streams, y, p, "attention")
+            if block.dense is not None:
+                p = f"layers.{block.dense}."
+                y = self.dense(self.read(streams, p, "ffn"), p + "ffn.ffn.")
+            elif block.bank is not None:
+                y = self.moe(self.read(streams, p, "ffn"), shortcut, p, block.bank)
+            else:
+                continue
+            streams = self.write(streams, y, p, "ffn")
+        self._offset = start + len(ids)
+        last = self.read(streams[-1:], "", "final")
+        logits = torch.mm(last, self.weight("output.weight").T, out_dtype=torch.float32)
+        return self.tp.all_gather(logits).view(1, -1)

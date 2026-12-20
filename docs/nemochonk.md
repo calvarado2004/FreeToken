@@ -1,0 +1,39 @@
+# NemoChonk Nano Preview on Ampere
+
+Experimental text inference for the [original Mistral checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07). Install the `nemochonk` extra in the FreeToken environment for Mistral Common and Tekken. Point the engine at the directory containing the consolidated safetensors index, shards, `params.json` and `tekken.json`.
+
+## Coverage
+
+The decoder follows 72 sublayers with 32 Gated DeltaProduct mixers, eight sparse multi-query attention mixers, four dense feed-forwards and 28 routed layers. Each GDP token decays the state once and performs three updates. The sparse indexer selects up to 2,048 causal positions. The latent experts use the checkpoint's packed MXFP4 matrices and block-32 E8M0 scales. Each rank reduces its routed output before the latent RMS norm.
+
+The [reference implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia) targets newer GPUs. The Ampere port uses stored BF16 dense projections directly, BF16 KV and BF16 index keys. This bypasses MXFP8 conversion and FP8 indexer rounding. Routing, selected positions and logits may differ. Compare against the reference before relying on generated answers.
+
+The initial scope is one text request at a time, at most 8,192 total tokens. Prefix sharing, CUDA graphs and speculation are disabled because the recurrent state and index keys belong to a single request. Start every fresh request at offset zero. Vision, tool calls, MTP and CPU or hybrid expert compute are unsupported.
+
+## Four-GPU verification
+
+Use an idle machine. The opt-in checkpoint test loads the actual weights, compares whole prefill logits against chunked prefill plus one decode step, and exits. The comparison checks state continuation across two execution paths. It does not establish reference-model parity.
+
+```bash
+python -m pytest -q tests/models/nemochonk tests/moe/test_expert_shard.py
+CUDA_DEVICE_ORDER=PCI_BUS_ID NEMOCHONK_CHECKPOINT="$HOME/models/NemoChonk-Nano-95B-A7B-Preview" \
+  python -m pytest -s -q tests/models/nemochonk/test_nano.py -k tp4_checkpoint
+```
+
+For TP greater than one, the engine requires GPU offload and NUMA host pools. Each worker binds to the intersection of its GPU's local CPUs and its inherited CPU set before communication starts. The upstream planner places ranks by PCI locality even when GPU ordinals are interleaved. Unknown locality, rejected memory binding, or resident expert pages outside the assigned node stop startup. Check each rank's CPU list, the placement report, and every rank's pinned-page counts.
+
+On two sockets with two GPUs per socket, each node stores 22.3125 GiB of routed weights. Each GPU reads one 1,024-wide slice of its node's 2,048-wide expert bank. A 10,000-slot cache uses about 7.78 GiB per GPU, plus 2.61 GiB of dense weights per rank. Runtime buffers, workspaces, KV, recurrent state and communication need additional space.
+
+## Local serving experiment
+
+Use only after the hardware tests pass on the same commit. Keep the route check enabled for the initial correctness run. It adds synchronization and affects throughput.
+
+```bash
+FREETOKEN_CHECK_SPLIT_EXPERTS=1 ft serve \
+  --model-path "$HOME/models/NemoChonk-Nano-95B-A7B-Preview" \
+  --gpu 0,1,2,3 --tp-size 4 --moe-strategy offload --moe-host-pool numa \
+  --moe-cache-size 10000 --expert-load serial --max-running-requests 1 \
+  --max-seq-len-override 8192 --num-tokens 8192 --max-prefill-length 128 \
+  --cache-type naive --attention-backend triton --dtype bfloat16 --text-model-only \
+  --host 127.0.0.1 --port 8087
+```
