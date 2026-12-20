@@ -38,16 +38,19 @@
 +            "acceptance_rate": ratios["acceptance_rate"] if ratios else None,
 +            "mean_acceptance_length": ratios["mean_acceptance_length"] if ratios else None,
 +            "per_position": ratios["per_position"] if ratios else [],
-@@ -1229,0 +1249 @@
+@@ -1206,0 +1226,2 @@
++            "kv_used_pages": used_pages if total_pages else None,
++            "kv_total_pages": total_pages or None,
+@@ -1229,0 +1251 @@
 +        self._instance = None
-@@ -1245,0 +1266,4 @@
+@@ -1245,0 +1268,4 @@
 +        instance = (stats.get("instance_id"), (stats.get("model") or {}).get("id"))
 +        if instance != self._instance:
 +            self._spec = []
 +            self._instance = instance
-@@ -3326,0 +3351 @@
+@@ -3326,0 +3353 @@
 +    "nemochonk": {"temperature": 1.0, "top_p": 1.0},
-@@ -3995,0 +4021,16 @@
+@@ -3995,0 +4023,29 @@
 +    #profile-cards .card-inner {
 +      display: flex;
 +      flex-direction: column;
@@ -63,14 +66,27 @@
 +      object-fit: contain;
 +    }
 +    .profile-icon[src$=".gif"] { image-rendering: pixelated; }
++    /* The Nano GIF includes transparent margins around the mascot. */
++    .profile-icon[src$=".svg"] { padding: 26px; }
 +
-@@ -4394 +4435 @@
++    @media (min-width: 1081px) {
++      /* Share row heights even when a service name or status wraps. */
++      #profile-cards .card, #profile-cards .card-inner {
++        display: grid;
++        grid-template-rows: subgrid;
++        grid-row: span 4;
++        row-gap: 0;
++      }
++      #profile-cards .row { display: grid; align-items: center; }
++    }
++
+@@ -4394 +4450 @@
 -      grid-template-columns: repeat(3, minmax(0, 1fr));
 +      grid-template-columns: repeat(5, minmax(0, 1fr));
-@@ -4398 +4439 @@
+@@ -4398 +4454 @@
 -    @media (max-width: 1080px) {
 +    @media (max-width: 1060px) {
-@@ -4400,3 +4441,4 @@
+@@ -4400,3 +4456,10 @@
 -    }
 -
 -    @media (max-width: 620px) {
@@ -78,40 +94,51 @@
 +    }
 +
 +    @media (max-width: 520px) {
-@@ -4457 +4499,2 @@
++      .gauge-grid { gap: 8px; }
++      .gauge-grid .gauge { padding: 10px 5px 6px; }
++      .gauge-grid .gauge-title { font-size: 10px; letter-spacing: .02em; }
++      .gauge-grid .gauge svg { max-width: 130px; }
++    }
++    @media (max-width: 374px) {
+@@ -4457 +4520,2 @@
 -      font: 900 19px ui-sans-serif, system-ui, sans-serif;
 +      font: 900 16px ui-sans-serif, system-ui, sans-serif;
 +      font-variant-numeric: tabular-nums;
-@@ -4471,0 +4515 @@
+@@ -4471,0 +4536 @@
 +    .gauge-value-arc[stroke-dasharray="0.00 100"] { stroke-linecap: butt; }
-@@ -4748 +4792 @@
+@@ -4748 +4813 @@
 -          stops the other one first.
 +          stops the current profile first.
-@@ -4763 +4807 @@
+@@ -4763 +4828 @@
 -            2 FreeToken profiles — both bind :8081, so only one may be active at a time
 +            Loading FreeToken profiles…
-@@ -4984,0 +5029 @@
+@@ -4984,0 +5050 @@
 +      if (name.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
-@@ -5217,0 +5263 @@
+@@ -5217,0 +5284 @@
 +      const icon = modelIconSrc(profile.key);
-@@ -5240,0 +5287 @@
+@@ -5240,0 +5308 @@
 +            ${icon ? `<img class="profile-icon" src="${icon}" alt="" width="116" height="116"/>` : ""}
-@@ -5273,0 +5321,2 @@
+@@ -5273,0 +5342,2 @@
 +      document.getElementById("profiles-note").textContent =
 +        `${data.profiles.length} FreeToken profiles · One active at a time on port 8081`;
-@@ -5585 +5634 @@
+@@ -5571 +5641 @@
+-        format: v => v.toFixed(1),
++        format: v => v > 0 && v < 0.1 ? "<0.1" : v.toFixed(1),
+@@ -5585 +5655 @@
 -        sub: "SM occupancy",
 +        sub: "GPU busy time",
-@@ -5815 +5864 @@
+@@ -5815 +5885 @@
 -        ["Drafts verified", fmtInt(spec.drafts)],
 +        ["Blocks verified", fmtInt(spec.drafts)],
-@@ -5850,3 +5899,2 @@
+@@ -5830,0 +5901 @@
++      document.querySelector("#gauge-kv .gauge-sub").textContent = "paged pool in use";
+@@ -5850,3 +5921,2 @@
 -      if (isNum(data.spec_positions) && data.spec_positions > 0) {
 -        lengthSpec.max = 1 + data.spec_positions;
 -      }
 +      lengthSpec.max = isNum(data.spec_positions) && data.spec_positions > 0
 +        ? 1 + data.spec_positions : 6;
-@@ -5860,3 +5908,4 @@
+@@ -5860,3 +5930,4 @@
 -      perfNote.textContent = isNum(data.spec_window_seconds)
 -        ? `${model} · live engine counters · MTP over ${fmtNum(data.spec_window_seconds, 1)} s · /v1/stats`
 -        : `${model} · live engine counters · /v1/stats`;
@@ -119,7 +146,13 @@
 +        : isNum(data.spec_window_seconds) ? `MTP over ${fmtNum(data.spec_window_seconds, 1)} s`
 +        : "Awaiting MTP data";
 +      perfNote.textContent = `${model} · Live rates · ${scope} · /v1/stats`;
-@@ -8378,0 +8428 @@
+@@ -5864,0 +5936,5 @@
++      const kv = data.instant || {};
++      document.querySelector("#gauge-kv .gauge-sub").textContent =
++        isNum(kv.kv_used_pages) && kv.kv_total_pages
++          ? `${fmtInt(kv.kv_used_pages)} / ${fmtInt(kv.kv_total_pages)} pages`
++          : "paged pool in use";
+@@ -8378,0 +8455 @@
 +      if (value.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
 --- a/test_app.py
 +++ b/test_app.py
@@ -148,7 +181,11 @@
 @@ -635 +644 @@
 -        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg"})
 +        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg", "mistral-5-nano.gif"})
-@@ -1073,0 +1083,18 @@
+@@ -876,0 +886,2 @@
++        self.assertEqual(payload["instant"]["kv_used_pages"], 2400)
++        self.assertEqual(payload["instant"]["kv_total_pages"], 9600)
+@@ -1072,0 +1084,18 @@
++
 +    def test_idle_ratios_use_lifetime_totals_while_rates_decay(self):
 +        stats = dict(FREETOKEN_STATS, speculative=spec_counters(6, 12, 4, [3, 2, 1]))
 +        reports, _ = self.run_sampler(app.PerfSampler(), [stats, stats], [0.0, 12.0])
@@ -166,4 +203,3 @@
 +        reports, _ = self.run_sampler(app.PerfSampler(), [a, b], [0.0, 2.0])
 +        self.assertIsNone(reports[-1]["spec_window_seconds"])
 +        self.assertEqual(reports[-1]["spec"]["acceptance_rate"], 1 / 6)
-+
