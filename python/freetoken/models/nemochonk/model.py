@@ -43,6 +43,10 @@ def delta_steps(q, k, v, decay, beta):
 
 
 def rms(x, weight, eps):
+    if x.is_cuda:
+        from freetoken.kernel.triton.nano import nano_rms
+
+        return nano_rms(x, weight, eps)
     y = x.float()
     return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * weight.float()).bfloat16()
 
@@ -271,8 +275,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
 
     def moe(self, x, shortcut, p, bank):
         logits = self.linear(shortcut, p + "gate", fp32=True)
+        if len(logits) < 4:
+            logits = F.pad(logits, (0, 0, 0, 4 - len(logits)))
         weights, ids = route(logits, self.weight(p + "router_biases"),
                              self.config.num_experts_per_tok, self.config.routed_scaling_factor)
+        weights, ids = weights[:len(x)], ids[:len(x)]
         z = self.linear(shortcut, p + "routed_expert_down_proj")
         z = self.experts[bank].routed_forward(z, weights, ids, reduce=False)
         shared = self.dense_partial(x, p + "shared_experts.")

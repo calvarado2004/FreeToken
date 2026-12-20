@@ -178,7 +178,9 @@ class NanoMxfp4MoEKernel(MoEKernel):
         hidden = project(routed, "up")
         clamped = (layer.limit * torch.tanh(hidden.float() / layer.limit)).to(x.dtype)
         out = project(clamped.relu().square(), "down").view(x.size(0), layer.top_k, -1)
-        return (out * topk_weights.unsqueeze(-1)).sum(1)
+        from freetoken.kernel.triton.nano import nano_weighted_sum
+
+        return nano_weighted_sum(out, topk_weights)
 
 
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
