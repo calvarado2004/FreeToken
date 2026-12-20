@@ -8,6 +8,17 @@ import torch
 from freetoken.models.nemochonk.model import NemoChonkForCausalLM
 
 
+def test_verification_sections_preserve_layer_order():
+    from freetoken.models.nemochonk.config import Block
+    from freetoken.models.nemochonk.verify import sections
+
+    blocks = tuple(Block(i, sparse, None, None) for i, sparse in
+                   enumerate((False, False, True, False, True, True, False)))
+    groups = sections(blocks)
+    assert groups == (blocks[:2], blocks[2:4], blocks[4:5], blocks[5:])
+    assert sections(blocks[2:]) == groups[1:]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs Triton")
 @pytest.mark.parametrize("n,expanded", [(1, True), (4, False), (128, False)])
 def test_residual_write_exact(n, expanded):
@@ -208,16 +219,13 @@ def _run(rank, path):
         model = engine.model
         prompt = "List the integers from 1 through 200 separated by commas."
         assert model.graph_verify and len(model._graphs) == len(model._sections)
-        packed = model.pack_gdp
-        modes = [(False, False)]
-        if packed:
-            modes.append((True, False))
-        modes.append((packed, True))
+        modes = [False, True]
         # Collect all four target rows at each step separately from timings.
         # The generated sequence crosses different MTP rejection boundaries.
         ref = None
         forward = engine.forward_logits
-        for i, (model.pack_gdp, model.graph_verify) in enumerate(modes):
+        for i, enabled in enumerate(modes):
+            model.graph_verify = enabled
             rows = []
 
             def record(batch):
@@ -233,18 +241,18 @@ def _run(rank, path):
                 assert tokens == ref[1]
                 torch.testing.assert_close(rows, ref[0], rtol=0, atol=0)
             if rank == 0:
-                print(f"NANO_VERIFY exact pack={model.pack_gdp} graphs={model.graph_verify} "
+                print(f"NANO_VERIFY exact graphs={model.graph_verify} "
                       f"forwards={len(rows)} sections={len(model._graphs)}", flush=True)
         del rows, ref
         reference = None
-        for uid, (model.pack_gdp, model.graph_verify) in enumerate(modes + modes[::-1], 70):
+        for uid, enabled in enumerate(modes + modes[::-1], 70):
+            model.graph_verify = enabled
             if rank == 0:
-                print(f"NANO_VERIFY uid={uid} pack={model.pack_gdp} graphs={model.graph_verify}", flush=True)
+                print(f"NANO_VERIFY uid={uid} graphs={model.graph_verify}", flush=True)
             result = generate(prompt, uid, True, 128)
             if reference is None:
                 reference = result
             assert result == reference
-        model.pack_gdp = packed
         model.graph_verify = True
 
     def exercise_high_slots():

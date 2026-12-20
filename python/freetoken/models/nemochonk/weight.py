@@ -9,8 +9,6 @@ from safetensors import safe_open
 
 from freetoken.layers.quantization import QuantKind
 
-GDP_INPUTS = {"wq": 3072, "wk": 9216, "wv": 4608, "wo_gate": 1536, "w_beta": 72, "w_decay": 24}
-
 
 @contextmanager
 def checkpoint(model_path):
@@ -29,25 +27,7 @@ def iter_weights(model_path, device, *, include_moe_experts, include_non_moe):
     if not include_non_moe:
         return
     with checkpoint(model_path) as files:
-        # Materialize one GDP input bank at a time on the host before the
-        # segmented TP cut. The sparse mixers have wq/wk/wv but no w_decay.
-        packed = set()
-        for key in files:
-            if not key.startswith("layers.") or not key.endswith(".attention.w_decay.weight"):
-                continue
-            prefix = key.removesuffix("w_decay.weight")
-            pieces = []
-            for role, width in GDP_INPUTS.items():
-                name = prefix + role + ".weight"
-                matrix = files[name].get_tensor(name)
-                if matrix.shape != (width, 3072):
-                    raise ValueError(f"invalid GDP input {name}: {matrix.shape}")
-                packed.add(name)
-                pieces.append(matrix)
-            yield (prefix + "gdp_input.weight").replace(".", "_"), torch.cat(pieces)
         for name, shard in files.items():
-            if name in packed:
-                continue
             if name.startswith(("mtp_", "vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")):
                 continue
             # Ampere uses the stored BF16 projections directly. qscale_weight is for MXFP8 conversion.

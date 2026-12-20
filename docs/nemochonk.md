@@ -8,7 +8,7 @@ The decoder follows 72 sublayers with 32 Gated DeltaProduct mixers, eight sparse
 
 The [reference implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia) targets newer GPUs. The Ampere port uses stored BF16 dense projections directly, BF16 KV and BF16 index keys. This bypasses MXFP8 conversion and FP8 indexer rounding. Routing, selected positions and logits may differ. Compare against the reference before relying on generated answers.
 
-One text request runs at a time. The default is 8,192 slots. The Lenovo service allows 262,144 prompt and generation tokens combined plus three reserved verify slots. Prefix sharing and CUDA graphs are disabled because the recurrent state and index keys belong to a single request. Start every fresh request at offset zero. Vision, tool calls and CPU or hybrid expert compute are unsupported.
+One text request runs at a time. The default is 8,192 slots. The Lenovo service allows 262,144 prompt and generation tokens combined plus three reserved verify slots. Prefix sharing is disabled because the recurrent state and index keys belong to a single request. TP4 supports partial CUDA graph replay during four-row verification. Start every fresh request at offset zero. Vision, tool calls and CPU or hybrid expert compute are unsupported.
 
 The optional MTP path unrolls one checkpoint layer three times. Its own packed experts stay on GPU, sharded along the intermediate dimension. It reuses both target embedding and head. The draft pairs each final target feature with the following token and recomputes provisional rows from verified features on the next step. The target verifies the pending token plus all drafts together. For each GDP layer it saves a state after the third update of every token and restores the convolution window and FP32 state at the committed boundary. The scheduler reserves three slots for speculative rows. Omit both speculative flags for plain decoding.
 
@@ -52,6 +52,12 @@ Add `NEMOCHONK_IO_AB=1` to the TP4 MTP test above to compare both policies. It w
 ## Decode operations
 
 The target precomputes FP32 residual coefficients and the GDP decay constant at weight load. Each GDP mixer pads its input once for six projections. The three residual writes share one kernel with separate rounded FP32 products and addition. Through position 2,048 all causal keys qualify, so the target and draft skip scoring projections while still writing every index key. Set `FREETOKEN_NANO_REFERENCE_OPS=1` to use the previous operations. Add `NEMOCHONK_OPS_AB=1` to the long MTP test to compare prefill logits, generated IDs and decode rates in alternating order.
+
+### Four-row verification graphs
+
+TP4 with three drafts runs the first verification eagerly. The next step captures nine sections on the engine stream. Their CUDA graphs include the recurrent mixers, expert routing, NUMA shard loads, FP32 collectives and residual updates. Attention stays eager because its KV addresses, lengths and owning ranks vary. The generic engine graph runner remains disabled. Each replay stages every accepted convolution and FP32 state slice before launching the first section, because later sections can reuse earlier temporary storage. A cache rebuild discards all section graphs before reallocating expert buffers.
+
+Set `FREETOKEN_NANO_VERIFY_GRAPHS=0` for eager verification. Split-expert route checking also selects eager execution. Add `NEMOCHONK_CHECK_REPLAY=1 NEMOCHONK_VERIFY_AB=1` to the long checkpoint test to compare the first three replays against eager section outputs and states, check all verification logits over a short continuation, and time repeated generations in both orders. For timing alone, omit `NEMOCHONK_CHECK_REPLAY`.
 
 ## Long sessions
 

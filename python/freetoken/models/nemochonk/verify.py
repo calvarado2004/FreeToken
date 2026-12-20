@@ -11,10 +11,7 @@ def sections(blocks):
     return tuple(blocks[a:b] for a, b in zip(starts, starts[1:] + [len(blocks)]))
 
 
-def _inputs(streams, attention, history, keys):
-    yield streams
-    if attention is not None:
-        yield attention
+def _state_tensors(history, keys):
     for p in keys:
         conv, state = history[p]
         yield conv["q"]
@@ -30,11 +27,11 @@ class VerifySection:
         self.keys = tuple(f"layers.{b.mixer}.attention." for b in blocks if not b.sparse)
         # commit_prefix selects a different slice after each acceptance decision.
         # Snapshot the *inputs* before gdp replaces history entries with its outputs.
-        self.inputs = [torch.empty_like(t, memory_format=torch.contiguous_format)
-                       for t in _inputs(streams, attention, model._history, self.keys)]
-        buffers = iter(self.inputs)
-        x = next(buffers)
-        y = next(buffers) if attention is not None else None
+        self.streams = torch.empty_like(streams, memory_format=torch.contiguous_format)
+        self.attention = torch.empty_like(attention) if attention is not None else None
+        self.state_inputs = [torch.empty_like(t, memory_format=torch.contiguous_format)
+                             for t in _state_tensors(model._history, self.keys)]
+        buffers = iter(self.state_inputs)
         initial = {}
         for p in self.keys:
             conv = {k: next(buffers) for k in ("q", "k", "v")}
@@ -47,7 +44,7 @@ class VerifySection:
         try:
             self.graph.capture_begin(pool=pool)
             try:
-                self.output = model._section(blocks, x, y, verify=True)
+                self.output = model._section(blocks, self.streams, self.attention, verify=True)
             finally:
                 self.graph.capture_end()
             self.history = model._history
@@ -58,13 +55,12 @@ class VerifySection:
         # A later section's outputs can occupy an earlier section's temporary
         # storage in the shared pool. Save all accepted rows before replay 0.
         if self.keys:
-            incoming = list(_inputs(None, None, history, self.keys))[1:]
-            torch._foreach_copy_(self.inputs[-len(incoming):], incoming)
+            torch._foreach_copy_(self.state_inputs, list(_state_tensors(history, self.keys)))
 
     def replay(self, streams, attention, history):
-        self.inputs[0].copy_(streams)
+        self.streams.copy_(streams)
         if attention is not None:
-            self.inputs[1].copy_(attention)
+            self.attention.copy_(attention)
         self.graph.replay()
         history.update(self.history)
         return self.output
