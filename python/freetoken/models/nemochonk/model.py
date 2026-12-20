@@ -129,8 +129,15 @@ class NemoChonkForCausalLM(BaseLLMModel):
     def weight(self, name):
         return getattr(self, name.replace(".", "_"))
 
-    def linear(self, x, name):
-        return F.linear(x, self.weight(name + ".weight"))
+    def linear(self, x, name, *, router=False):
+        # Short chunks and single-token GEMVs can use different reduction orders. Keep
+        # one GEMM shape here so small rounding differences don't change expert choices.
+        count = x.size(0)
+        rows = F.pad(x, (0, 0, 0, 32 - count)) if count < 32 else x
+        weight = self.weight(name + ".weight")
+        if router:
+            return torch.mm(rows, weight.T, out_dtype=torch.float32)[:count]
+        return F.linear(rows, weight)[:count]
 
     def read(self, streams, prefix, role):
         if role == "shortcut_moe":
@@ -224,7 +231,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         return self.tp.all_reduce(self.linear(hidden, p + "w2"))
 
     def moe(self, x, shortcut, p, bank):
-        logits = F.linear(shortcut.float(), self.weight(p + "gate.weight").float())
+        logits = self.linear(shortcut, p + "gate", router=True)
         weights, ids = route(logits, self.weight(p + "router_biases"),
                              self.config.num_experts_per_tok, self.config.routed_scaling_factor)
         z = self.linear(shortcut, p + "routed_expert_down_proj")

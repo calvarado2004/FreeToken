@@ -238,7 +238,6 @@ def _checkpoint_worker(rank, path):
         similarity = F.cosine_similarity(whole, replay).item()
         print(f"rank {rank} chunked vs whole logits cosine {similarity}, "
               f"top tokens {whole.argmax().item()} / {replay.argmax().item()}")
-        assert similarity > 0.99
         prompt_len = len(ids)
         for _ in range(budget):
             token = replay.argmax().item()
@@ -254,6 +253,7 @@ def _checkpoint_worker(rank, path):
             print(f"greedy decode {len(ids) - prompt_len} tokens, EOS={token == tokenizer.eos_token_id}, "
                   f"answer={answer!r}")
         assert len(ids) > prompt_len and torch.isfinite(replay).all()
+        assert similarity > 0.99
     finally:
         engine.shutdown()
 
