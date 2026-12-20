@@ -8,6 +8,73 @@ import torch
 from freetoken.models.nemochonk.model import NemoChonkForCausalLM
 
 
+def _draft_trial(proposer, sections, compact):
+    """Test-only draft alternatives. Leave the target verifier and its logits alone."""
+    from freetoken.models.nemochonk.model import rms
+
+    draft, target = proposer.draft, proposer.target
+    eager = draft.forward
+    prefix = "mtp_layers.0."
+    graphs = {}
+    warmed = set()
+
+    def norm(x, key):
+        return rms(x, draft.weight(key + ".weight"), draft.config.rms_norm_eps)
+
+    def before(tokens, hidden):
+        e = norm(target.embeddings(tokens), "mtp_norm_e")
+        h = norm(hidden, "mtp_norm_h")
+        x = draft.linear(torch.cat((e, h), -1), "mtp_linear")
+        return x, norm(x, prefix + "shortcut_moe_pre_norm"), norm(x, prefix + "attention_norm")
+
+    def after(x, shortcut, y):
+        residual = x.float() + y
+        ffn = draft.moe(norm(residual, prefix + "ffn_norm"), shortcut, prefix, 0)
+        return norm(residual + ffn, "mtp_norm")
+
+    def replay(fn, *args):
+        key = fn, len(args[0])
+        if key not in warmed:
+            warmed.add(key)
+            return fn(*args)
+        if key not in graphs:
+            inputs = tuple(t.contiguous().clone() for t in args)
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin()
+            try:
+                outputs = fn(*inputs)
+            finally:
+                graph.capture_end()
+            graphs[key] = graph, inputs, outputs
+        graph, inputs, outputs = graphs[key]
+        for dest, src in zip(inputs, args):
+            dest.copy_(src)
+        graph.replay()
+        return outputs
+
+    def forward(tokens, hidden, start):
+        if not sections or len(tokens) > 4:
+            return eager(tokens, hidden, start)
+        x, shortcut, q = replay(before, tokens, hidden)
+        y = draft.sparse(q, prefix + "attention.", 0, start, None)
+        return replay(after, x, shortcut, y)
+
+    def pick(hidden):
+        if not compact:
+            return target.logits(hidden).argmax(-1)
+        # Use the same padded multiplication. A local word index fits exactly in FP32.
+        w = target.weight("output.weight")
+        x = torch.nn.functional.pad(hidden, (0, 0, 0, 4 - len(hidden)))
+        local = torch.mm(x, w.T, out_dtype=torch.float32)[:1]
+        score, index = local.max(-1)
+        pairs = target.tp.all_gather(torch.stack((score, index.float()), dim=1)).view(-1, 2)
+        # Both reductions select the first maximum, preserving global vocabulary order.
+        winner = pairs[:, 0].argmax().view(1)
+        return winner * len(w) + pairs[:, 1].index_select(0, winner).long()
+
+    return forward, pick, graphs
+
+
 def test_verification_sections_preserve_layer_order():
     from freetoken.models.nemochonk.config import Block
     from freetoken.models.nemochonk.verify import sections
@@ -193,6 +260,36 @@ def _run(rank, path):
         if use_mtp:
             spec.release(req)
         return result
+
+    def compare_drafts():
+        from unittest.mock import patch
+        proposer = spec.proposer
+        prompt = "List the integers from 1 through 200 separated by commas."
+        ref = None
+        modes = [(False, False), (False, True), (True, False), (True, True)]
+        trials = {m: _draft_trial(proposer, *m) for m in modes}
+        for i, mode in enumerate(modes + modes[::-1]):
+            forward, pick, graphs = trials[mode]
+            pieces = []
+
+            def record(hidden):
+                ids = pick(hidden)
+                pieces.append(ids)
+                return ids
+
+            with patch.object(proposer.draft, "forward", forward), patch.object(proposer, "_trial_pick", record, create=True):
+                if i < 4:
+                    generate(prompt, 200 + i, True, 128)
+                    pieces.clear()
+                if rank == 0:
+                    print(f"NANO_DRAFT graphs={mode[0]} compact={mode[1]} captured={len(graphs)}", flush=True)
+                tokens = generate(prompt, 210 + i, True, 192)
+            candidate = tokens, torch.cat(pieces).cpu().tolist()
+            if ref is None:
+                ref = candidate
+            assert candidate == ref, mode
+            if rank == 0:
+                print(f"NANO_DRAFT exact {len(tokens)} outputs and {len(candidate[1])} proposals", flush=True)
 
     def compare_ops():
         graphs = engine.model.graph_verify
@@ -459,6 +556,8 @@ def _run(rank, path):
             compare_ops()
         if os.getenv("NEMOCHONK_VERIFY_AB"):
             compare_verify()
+        if os.getenv("NEMOCHONK_DRAFT_AB"):
+            compare_drafts()
         if long:
             exercise_long()
     finally:

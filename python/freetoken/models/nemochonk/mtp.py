@@ -166,7 +166,10 @@ class NanoProposer(Proposer):
             hidden = self.draft.forward(ids, hidden, start)[-1:]
             start += len(ids)
             # All ranks see the same rank-ordered FP32 vocabulary, including ties.
-            ids = self.target.logits(hidden).argmax(-1)
+            if hasattr(self, "_trial_pick"):
+                ids = self._trial_pick(hidden)
+            else:
+                ids = self.target.logits(hidden).argmax(-1)
             drafts.append(ids)
         return SpecProposal(torch.stack(drafts, dim=1))
 
