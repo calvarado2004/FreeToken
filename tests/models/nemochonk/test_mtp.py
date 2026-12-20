@@ -47,11 +47,14 @@ def _run(rank, path):
     from freetoken.utils.hf import load_tokenizer
 
     long = bool(os.getenv("NEMOCHONK_LONG"))
-    slots = 500003 if long else 8192
+    usable = int(os.getenv("NEMOCHONK_USABLE", "262144"))
+    slots = usable + 3 if long else 8192
+    pages = ((slots + 31) // 32) * 32
     config = EngineConfig(
         path, DistributedInfo(rank, 4), torch.bfloat16, moe_strategy="offload",
-        moe_host_pool="numa", expert_load="serial", moe_cache_size=12000 if long else 10000,
-        max_running_req=1, max_seq_len_override=slots, num_token_override=500032 if long else slots,
+        moe_host_pool="numa", expert_load="serial",
+        moe_cache_size=int(os.getenv("NEMOCHONK_EXPERT_SLOTS", "13500")) if long else 10000,
+        max_running_req=1, max_seq_len_override=slots, num_token_override=pages,
         attention_backend="triton", distributed_timeout=600,
         speculative_algorithm="mtp", speculative_num_steps=3,
     )
@@ -133,21 +136,21 @@ def _run(rank, path):
 
     def exercise_long():
         # Allocate and touch the entire history. This checks addressing and memory at
-        # the limit with synthetic KV, without claiming a half-million-token quality test.
-        assert engine.max_seq_len == config.advertised_context == 500000
+        # the limit with synthetic KV, without claiming a full-length quality test.
+        assert engine.max_seq_len == config.advertised_context == usable
         draft = spec.proposer.draft
         cache = engine.kv_cache
         for i, (keys, values, index) in enumerate(cache.layers):
-            assert len(keys) == (500033 if i % 4 == rank else 8195)
+            assert len(keys) == (pages + 1 if i % 4 == rank else 8195)
             keys.zero_()
             values.zero_()
             index.normal_()
         for t in draft._draft_kv[:2]:
             t.zero_()
         draft._indices[0].normal_()
-        for end in (8191, 8192, 499999):
+        for end in (8191, 8192, usable - 129, usable - 1):
             start = end - 128
-            req = Req(torch.zeros(end, dtype=torch.int32), 0, start, 4, 99, SamplingParams(), None)
+            req = Req(torch.zeros(end, dtype=torch.int32), 0, start, 129, 99, SamplingParams(), None)
             engine.model._uid = req.uid
             engine.model._history.clear()
             engine.model._offset = start
@@ -162,6 +165,25 @@ def _run(rank, path):
             req.complete_one()
             spec.on_prefill(batch, first)
             pool[0, end] = first[0]
+            if end == usable - 129:
+                # Measure the cost of scanning the full index without interpreting
+                # the acceptance rate on synthetic history as model quality.
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(16):
+                    req.widen_pending(3)
+                    spec.propose_into([req], pool)
+                    step = spec.verify_step(batch_for(req, "verify"), BatchSamplingArgs(None))
+                    step.copy_done_event.synchronize()
+                    n = int(step.emitted_cpu[0]) + 1
+                    req.commit_pending(n)
+                    pool[0, req.cached_len] = step.next_tokens_gpu[0, n - 1]
+                torch.cuda.synchronize()
+                elapsed = time.perf_counter() - t0
+                if rank == 0:
+                    print(f"NANO_LIMIT synthetic steps=16 start={end} ms_per_step={elapsed * 1000 / 16:.2f}")
+                spec.release(req)
+                continue
             req.widen_pending(3)
             spec.propose_into([req], pool)
             batch = batch_for(req, "verify")
