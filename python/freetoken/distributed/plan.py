@@ -100,6 +100,10 @@ def get_parallel() -> ParallelState:
     info = try_get_tp_info()
     if info is not None and info.size == 1:
         return ParallelState(tp=SINGLE_GROUP)
+    if info is not None:
+        # Standalone tools such as ft bench bw only install DistributedInfo.
+        # Meta builds need the same local geometry as the serving rank.
+        return ParallelState(tp=ParallelGroup(info.rank, info.size))
     raise RuntimeError("ParallelState has not been set")
 
 

@@ -26,7 +26,7 @@ TLS_SERVER_NAME="${TLS_SERVER_NAME:-lenovo-thinkstation.levelg.io}"
 TP_SIZE="${TP_SIZE:-4}"
 MEMORY_RATIO="${MEMORY_RATIO:-0.90}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-1}"
-MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-1024}"
+MAX_PREFILL_LENGTH="${MAX_PREFILL_LENGTH:-2048}"
 EXPERT_LOAD="${EXPERT_LOAD:-serial}"
 MOE_HYBRID_FETCH_FRACTION="${MOE_HYBRID_FETCH_FRACTION:-}"
 # MoE strategy (offload|hybrid|cpu|gpu); empty lets the engine pick from the benchbw profile.
@@ -115,6 +115,21 @@ running_pid() {
 # Two handles that do work: the venv interpreter they were spawned from (specific to this
 # checkout), and whoever is listening on the service's ports.
 service_pids() {
+    # A shared virtualenv and shared listen ports no longer identify one card.
+    # Restrict systemd teardown to this unit's own ft process and TP children.
+    if [[ -n "${FREETOKEN_SYSTEMD_UNIT:-}" ]]; then
+        local pid cmd group="/sys/fs/cgroup/system.slice/$FREETOKEN_SYSTEMD_UNIT"
+        [[ "$FREETOKEN_SYSTEMD_UNIT" =~ ^freetoken-(glm53-mtp|qwen4|nemochonk-nano)\.service$ ]] || return 1
+        [[ -r "$group/cgroup.procs" ]] || return 0
+        while read -r pid; do
+            [[ -r "/proc/$pid/cmdline" && -O "/proc/$pid" ]] || continue
+            cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
+            case "$cmd" in
+                "$FT_DIR"/.venv/bin/python*" $FT serve "*|"$FT serve "*|"$FT_DIR"/.venv/bin/python*" -c from multiprocessing."*) echo "$pid" ;;
+            esac
+        done < "$group/cgroup.procs"
+        return 0
+    fi
     {
         pgrep -u "$(id -u)" -f "ft serve --model $MODEL" 2>/dev/null
         # python or python3: a uv venv's entry points run .venv/bin/python, so their spawn children do too

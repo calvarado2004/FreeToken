@@ -1134,6 +1134,18 @@ class Engine:
         # pick (parallel for scattered experts, with a low-RAM fallback to serial).
         expert_parallel = {"serial": False, "parallel": True}.get(config.expert_load, None)
         check_locked_fetch_config(config)
+        placed = numa_placement()
+        if placed is not None and self.split_experts is None and not config.use_dummy_weight and method is not None:
+            from freetoken.moe.placement import node_memory_bytes
+
+            node, _, siblings, _ = placed
+            room = node_memory_bytes(node)
+            local_bytes = self._pinned_bank_bytes(config, method, layer_methods)
+            if room and local_bytes and local_bytes * siblings > room:
+                raise MemoryError(
+                    f"NUMA node {node} has {room} bytes for {siblings} local ranks "
+                    f"requiring {local_bytes} bytes of expert banks each"
+                )
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
         probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
@@ -1403,8 +1415,8 @@ class Engine:
                     "--moe-hybrid-fetch-fraction must be finite and in [0, 1], "
                     f"got {explicit_fraction!r}"
                 )
-            cache.hybrid_max_fetch = cache.num_experts  # fraction becomes the cap
-            cache.hybrid_fetch_fraction = explicit_fraction
+            cache.hybrid_max_fetch = cache.num_experts if explicit_fraction else 0
+            cache.hybrid_fetch_fraction = [explicit_fraction] * cache.num_layers
             logger.info_rank0(
                 "--moe-hybrid-fetch-fraction: fetching %.1f%% of each decode "
                 "step's expert misses over PCIe",
@@ -1509,11 +1521,6 @@ class Engine:
         max_tokens *= config.decode_rows_per_req
         # a DSV4 dSpark verify hands the CPU pool 1 + gamma rows per request
         max_tokens = max(max_tokens, _cpu_moe_max_tokens(config))
-        # Match GraphRunner's explicit-size precedence, including an empty list.
-        if config.cuda_graph_bs is not None:
-            graph_enabled = bool(config.cuda_graph_bs)
-        else:
-            graph_enabled = config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
         executor = CpuMoeExecutor(

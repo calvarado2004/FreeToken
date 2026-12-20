@@ -129,46 +129,26 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
         """
         return hidden_states
 
+    stream_wide_verify = True
+
     def _prefill_routed(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
-        # Whole-layer streaming moves all num_experts rows per layer; a small
-        # chunk touches at most T*top_k of them, so below that crossover the
-        # decode-style on-demand slot path strictly moves fewer bytes (and
-        # keeps short-prompt slot residency -- hence hybrid decode's GPU/CPU
-        # route split -- unchanged). Mixing modes across chunks is safe: the
-        # streaming buffers disown their borrowed slots on invalidation.
         cache = self.offload_cache
         assert cache is not None
-
-        # A speculative verify is a decode wearing a prefill's clothes. The scheduler
-        # marks the batch "prefill" because the block is an extend over several
-        # positions, but it carries block_size rows per request, not a prompt -- and it
-        # runs on the critical path of every decode step.
-        #
-        # The path below fetches EVERY missing expert over PCIe, uncapped, with no CPU
-        # overlap. That is the right trade for a prompt, where the fetch amortizes over
-        # hundreds of tokens. For a 5-row block it moves up to T*top_k experts per layer
-        # with nothing hiding the latency: measured at ~0.4s per block against a 0.06s
-        # single-token step, which is the whole reason speculation lost to plain decode
-        # here rather than a low acceptance rate.
-        #
-        # Hybrid decode caps the fetch and overlaps the overflow on the CPU pool, which
-        # is what a handful of rows wants.
-        if (
-            getattr(get_global_ctx().batch, "speculative", False)
-            and cache.decode_target == "hybrid"
-        ):
+        verify = getattr(get_global_ctx().batch, "speculative", False)
+        # Wide dSpark verifies can use the capture-local overlap stream. Without
+        # overlap the synchronous whole-layer path is unsafe during capture.
+        dense = hidden_states.shape[0] * self.top_k >= min(self.num_experts, *cache.pool_sizes)
+        if dense and (not verify or cache.prefill_overlap):
+            return super()._prefill_routed(hidden_states, topk_weights, topk_ids)
+        if verify and cache.decode_target == "hybrid":
             return self._decode_routed(hidden_states, topk_weights, topk_ids)
-        # unpinned (LOCKED) layers must take the base materialize path: their copy_missing is the whole-layer pageable branch with position == expert id, which ensure_experts's LRU slot remap would contradict (the GEMM would gather other experts' weights)
-        # one threshold for all layers (the smallest pool): with overlap prefill, the layers of a chunk must all stream or all take the slot path
-        if (
-            hidden_states.shape[0] * self.top_k >= min(self.num_experts, *cache.pool_sizes)
-            or cache.is_unpinned_layer(self.layer_id)
-        ):
+        if cache.is_unpinned_layer(self.layer_id):
+            # Locked layers use expert IDs directly, never LRU-remapped slot IDs.
             return super()._prefill_routed(hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)  # in-place expert-id -> slot
         cache.copy_missing()

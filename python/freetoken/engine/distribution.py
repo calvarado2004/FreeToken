@@ -76,7 +76,7 @@ def local_distribution_snapshot(engine: Any) -> dict[str, Any]:
     rank = int(engine.config.tp_info.rank)
     free, total = torch.cuda.mem_get_info(engine.device)
     placed = numa.placement()
-    node = placed[0] if placed is not None else numa.device_numa_node(rank)
+    node = placed[0] if placed is not None else numa.device_numa_node(engine.device.index if engine.device.index is not None else rank)
     node_cpus = (
         list(placed[1]) if placed is not None else sorted(numa.allowed_cpus())
     )

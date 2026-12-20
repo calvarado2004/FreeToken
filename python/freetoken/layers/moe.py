@@ -414,7 +414,7 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
-        if getattr(get_global_ctx().batch, "speculative", False):
+        if getattr(get_global_ctx().batch, "speculative", False) and not getattr(self, "stream_wide_verify", False):
             # A speculative verify is a few rows per request on the decode critical path,
             # and it is replayed from a CUDA graph. Whole-layer streaming costs far more
             # than the on-demand slot fetch for a handful of rows, and it is not

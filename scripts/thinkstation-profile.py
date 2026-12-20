@@ -1,0 +1,41 @@
+"""Emit the systemd drop-in for a card using this checkout and its editable venv.
+
+Use with systemctl edit --stdin --drop-in=90-unified.conf, adding --runtime
+for trials. The original service retains its model settings and resources.
+"""
+import argparse
+import subprocess
+from pathlib import Path
+
+
+def profile(name):
+    root = Path(__file__).resolve().parents[1]
+    if not (root / ".venv/bin/ft").is_file():
+        raise RuntimeError("install FreeToken in this checkout first")
+    unit = f"freetoken-{name}.service"
+    fragment = subprocess.check_output(["systemctl", "show", unit, "-p", "FragmentPath", "--value"], text=True)
+    lines = Path(fragment.strip()).read_text().replace(chr(92) + chr(10), " ").splitlines()
+    original = next(line.split("=", 1)[1] for line in lines if line.startswith("WorkingDirectory="))
+    if original != str(root.parent / name):
+        raise ValueError(f"Unexpected original working directory {original}")
+    print("[Service]")
+    print(f"WorkingDirectory={root}")
+    print(f"Environment=FT_DIR={root}")
+    print(f"Environment=FREETOKEN_SYSTEMD_UNIT={unit}")
+    # Both hybrid profiles read version 6 rows from benchbw/<GPU UUID>.json.
+    print("UnsetEnvironment=FREETOKEN_BENCHBW_PATH")
+    for key in ("ExecStart", "ExecStartPost"):
+        commands = [line for line in lines if line.startswith(key + "=")]
+        if commands:
+            print(key + "=")
+            for command in commands:
+                print(command.replace(original + "/", str(root) + "/"))
+    for key, prefix in (("ExecStop", ""), ("ExecStopPost", "-")):
+        print(key + "=")
+        print(f"{key}={prefix}/usr/bin/bash {root}/scripts/freetoken-dsv4.sh kill")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("name", choices=["qwen4", "glm53-mtp", "nemochonk-nano"])
+    profile(parser.parse_args().name)

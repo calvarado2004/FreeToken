@@ -18,14 +18,17 @@ def _parse(extra: list[str]):
         return parse_args(["--model", "/models/anon", *extra])
 
 
-def test_tls_certificate_and_key_are_parsed_as_a_pair():
+def test_tls_certificate_and_key_are_parsed_as_a_pair(tmp_path):
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert.touch()
+    key.touch()
     args, run_shell = _parse(
-        ["--ssl-certfile", "/certs/fullchain.pem", "--ssl-keyfile", "/certs/privkey.pem"]
+        ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)]
     )
 
     assert run_shell is False
-    assert args.ssl_certfile == "/certs/fullchain.pem"
-    assert args.ssl_keyfile == "/certs/privkey.pem"
+    assert args.ssl_certfile == str(cert)
+    assert args.ssl_keyfile == str(key)
 
 
 @pytest.mark.parametrize(

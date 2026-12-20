@@ -980,6 +980,9 @@ class OffloadMoeCache:
             return
         self._prefill_buffer_layer = [None, None]
         self._prefill_buffer_released = [True, True]
+        # The begin fence below already orders both buffers after prior work.
+        # A verify capture must never wait on release events recorded in warmup.
+        self._prefill_buffer_has_release_event = [False, False]
         if self.prefill_copy_stream is not None:
             # Fence this prefill's copy-stream work behind everything already enqueued
             # on the compute stream. The release/ready events only order against the
@@ -1229,13 +1232,20 @@ class OffloadMoeCache:
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
-        fraction = self.hybrid_fetch_fraction[layer_id] if self.hybrid_fetch_fraction is not None else 0.0
+        fraction = self._fetch_fraction_for(layer_id, expert_ids)
         max_fetch, cap = self.hybrid_max_fetch, None
         if layer_id in self.locked_hybrid:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+
+    def _fetch_fraction_for(self, layer_id: int, expert_ids: torch.Tensor) -> float:
+        """Apply the measured fraction once, independently of verification span."""
+        fractions = self.hybrid_fetch_fraction
+        if isinstance(fractions, (int, float)):
+            return fractions
+        return fractions[layer_id] if fractions is not None else 0.0
 
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer

@@ -33,12 +33,13 @@ def _ids(rank: int) -> torch.Tensor:
 def _run_rank(rank: int, tp: int, init_file: str, out: str) -> None:
     import torch.distributed as dist
 
-    from freetoken.distributed import set_tp_info
+    from freetoken.distributed import ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
     from freetoken.spec.runner import SpecRunner
 
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=tp)
     set_tp_info(rank=rank, size=tp)
+    set_parallel_state(ParallelState(tp=ParallelGroup(rank, tp, impl=TorchDistributedImpl())))
     runner = object.__new__(SpecRunner)  # only the agreement path, no engine
     runner._tp_size, runner._comm = tp, None
     dev = torch.device("cuda", rank)
