@@ -130,10 +130,14 @@ class NemoChonkForCausalLM(BaseLLMModel):
         return getattr(self, name.replace(".", "_"))
 
     def linear(self, x, name, *, fp32=False):
+        # Keep single-row decode and multi-row verification on the same GEMM shape.
+        count = len(x)
+        if count < 32:
+            x = F.pad(x, (0, 0, 0, 32 - count))
         weight = self.weight(name + ".weight")
         if fp32:
-            return torch.mm(x, weight.T, out_dtype=torch.float32)
-        return F.linear(x, weight)
+            return torch.mm(x, weight.T, out_dtype=torch.float32)[:count]
+        return F.linear(x, weight)[:count]
 
     def read(self, streams, prefix, role):
         if role == "shortcut_moe":
@@ -152,7 +156,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
         write = 2 * self.weight(writer + "write_logit").float().sigmoid()
         return streams * retention[:, None] + update[:, None, :].float() * write[:, None]
 
-    def gdp(self, x, p):
+    def gdp(self, x, p, verify=False):
         from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
 
         heads = 24 // self.tp.size
@@ -163,7 +167,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             if name not in history:
                 history[name] = raw.new_zeros(3, raw.size(-1))
             rows = torch.cat((history[name], raw))
-            history[name] = rows[-3:].clone()
+            history[name] = rows if verify else rows[-3:].clone()
             weight = self.weight(p + name + "_conv1d.weight")
             out = (rows.unfold(0, 4, 1).float() * weight.float()).sum(-1)
             return F.silu(out).to(x.dtype)
@@ -177,7 +181,13 @@ class NemoChonkForCausalLM(BaseLLMModel):
         if state is None:
             state = x.new_zeros((1, heads, 64, 128), dtype=torch.float32)
         steps = delta_steps(q, k, v, decay, beta)
-        slots = x.new_zeros((1, steps[0].size(1)), dtype=torch.int32)
+        if verify:
+            # GDP writes three times per token. Keep the last write for each
+            # position, starting from the previous committed FP32 state.
+            state = state.expand(len(x), -1, -1, -1).clone()
+            slots = torch.arange(len(x), device=x.device, dtype=torch.int32).repeat_interleave(3)[None]
+        else:
+            slots = x.new_zeros((1, steps[0].size(1)), dtype=torch.int32)
         y, state = fused_recurrent_gated_delta_rule(
             *steps, initial_state=state, inplace_final_state=True, ssm_state_indices=slots,
             use_qk_l2norm_in_kernel=True,
@@ -206,16 +216,20 @@ class NemoChonkForCausalLM(BaseLLMModel):
         query = self.linear(norm(x, "q_input_norm"), idx + "wq_b").view(-1, 4, 128)
         weights = self.linear(x, idx + "weights_proj")
         indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
-        pool, batch = ctx.kv_cache, ctx.batch
         q = self.linear(x, p + "wq").view(len(x), -1, 256)
         # The paged cache writer takes one flat row per token, even for a single KV head.
         k = self.linear(x, p + "wk")
         v = self.linear(x, p + "wv")
-        pool.store_kv(k, v, batch.out_loc, slot)
-        table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
-        # The scheduler table addresses individual tokens, even for multi-token allocator pages.
-        keys_kv = pool.k_cache(slot).view(-1, 256)
-        values_kv = pool.v_cache(slot).view(-1, 256)
+        if ctx is None:
+            keys_kv, values_kv, positions = self._draft_kv
+            keys_kv[start:end], values_kv[start:end] = k, v
+            table = positions[:, :end]
+        else:
+            pool, batch = ctx.kv_cache, ctx.batch
+            pool.store_kv(k, v, batch.out_loc, slot)
+            table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
+            keys_kv = pool.k_cache(slot).view(-1, 256)
+            values_kv = pool.v_cache(slot).view(-1, 256)
         if end <= self.config.index_topk:
             # All causal keys participate. A single FP32 softmax avoids split-K reductions
             # changing the route of a later expert when the prefill chunk size changes.
@@ -249,11 +263,36 @@ class NemoChonkForCausalLM(BaseLLMModel):
         z = rms(z, self.weight(p + "routed_expert_norm.weight"), self.config.rms_norm_eps)
         return self.linear(z, p + "routed_expert_up_proj", fp32=True) + shared
 
+    def embeddings(self, ids):
+        embed = self.weight("tok_embeddings.weight")
+        local = ids.long() - self.tp.rank * len(embed)
+        valid = (local >= 0) & (local < len(embed))
+        x = embed[local.clamp(0, len(embed) - 1)] * valid[:, None]
+        return self.tp.all_reduce(x.float())
+
+    def logits(self, hidden):
+        local = torch.mm(hidden, self.weight("output.weight").T, out_dtype=torch.float32)
+        # NCCL concatenates in rank-major order. Each verify row has its own vocabulary.
+        parts = self.tp.all_gather(local).view(self.tp.size, len(hidden), -1)
+        return parts.transpose(0, 1).reshape(len(hidden), -1)
+
+    def commit_prefix(self, start, count):
+        if not 1 <= count <= self._offset - start:
+            raise ValueError("invalid Nano verify prefix")
+        for p, (history, states) in self._history.items():
+            if len(states) != self._offset - start:
+                raise RuntimeError("missing Nano verify states")
+            # views are safe until the next conv cat and independent state allocation
+            self._history[p] = ({k: rows[count:count + 3] for k, rows in history.items()},
+                                states[count - 1:count])
+        self._offset = start + count
+
     def forward(self):
         ctx = get_global_ctx()
         batch = ctx.batch
-        if len(batch.reqs) != 1 or batch.phase == "verify":
-            raise ValueError("Nano supports a single ordinary request")
+        verify = batch.phase == "verify"
+        if len(batch.reqs) != 1 or (verify and batch.features is None):
+            raise ValueError("Nano supports a single stream with optional MTP")
         req = batch.reqs[0]
         start = req.cached_len
         if start == 0:
@@ -261,12 +300,8 @@ class NemoChonkForCausalLM(BaseLLMModel):
             self._uid = req.uid
         elif req.uid != self._uid or start != self._offset:
             raise RuntimeError("Nano state does not match the request prefix")
-        ids = batch.input_ids.long()
-        embed = self.weight("tok_embeddings.weight")
-        local = ids - self.tp.rank * len(embed)
-        valid = (local >= 0) & (local < len(embed))
-        x = embed[local.clamp(0, len(embed) - 1)] * valid[:, None]
-        streams = self.tp.all_reduce(x.float()).unsqueeze(1).expand(-1, 3, -1)
+        ids = batch.input_ids
+        streams = self.embeddings(ids).unsqueeze(1).expand(-1, 3, -1)
         slot = 0
         for block in self.config.blocks:
             p = f"layers.{block.mixer}."
@@ -277,7 +312,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 y = self.sparse(x, p + "attention.", slot, start, ctx)
                 slot += 1
             else:
-                y = self.gdp(x, p + "attention.")
+                y = self.gdp(x, p + "attention.", verify)
             streams = self.write(streams, y, p, "attention")
             if block.dense is not None:
                 p = f"layers.{block.dense}."
@@ -288,6 +323,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 continue
             streams = self.write(streams, y, p, "ffn")
         self._offset = start + len(ids)
-        last = self.read(streams[-1:], "", "final")
-        logits = torch.mm(last, self.weight("output.weight").T, out_dtype=torch.float32)
-        return self.tp.all_gather(logits).view(1, -1)
+        hidden = self.read(streams if batch.features is not None else streams[-1:], "", "final")
+        if batch.features is not None:
+            batch.features.final_hidden(hidden)
+        return self.logits(hidden if verify else hidden[-1:])
