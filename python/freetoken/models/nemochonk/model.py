@@ -7,15 +7,14 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import ShardSpec, get_parallel
+from freetoken.distributed import ShardPart, ShardSpec, get_parallel
 from freetoken.layers import make_moe_layer
 from freetoken.layers.moe import OffloadMoELayer
 from freetoken.models.blocks import BaseLLMModel
 
 from .config import NanoConfig
 from .verify import VerifySection, sections
-
-_GDP_INPUTS = ("wq", "wk", "wv", "wo_gate", "w_beta", "w_decay")
+from .weight import GDP_INPUTS
 
 
 def route(logits, bias, count, scale):
@@ -109,9 +108,9 @@ class NemoChonkForCausalLM(BaseLLMModel):
         self.pack_gdp = os.getenv("FREETOKEN_NANO_PACK_GDP", "1") == "1"
         self.graph_verify = os.getenv("FREETOKEN_NANO_VERIFY_GRAPHS", "1") == "1"
         self._sections = sections(config.blocks)
-        self._packs = {}
         self.reset_verify_graphs()
         self.tp = get_parallel().tp
+        self._widths = tuple(n // self.tp.size for n in GDP_INPUTS.values())
         self.experts = []
         self._history = {}
         self._indices = {}
@@ -178,11 +177,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._param(idx + name + ".weight", (width,))
                 self._param(idx + name + ".bias", (width,))
             return
+        attr = (prefix + "gdp_input.weight").replace(".", "_")
+        setattr(self, attr, torch.empty(sum(self._widths), 3072, dtype=torch.bfloat16))
+        self.register_shard(attr, ShardSpec(0, tuple(ShardPart(n) for n in GDP_INPUTS.values())))
         for name, width in (("q", 3072), ("k", 9216), ("v", 4608)):
-            self._param(prefix + "w" + name + ".weight", (width, 3072), 0)
             self._param(prefix + name + "_conv1d.weight", (width, 4), 0)
-        for name, width in (("wo_gate", 1536), ("w_beta", 72), ("w_decay", 24)):
-            self._param(prefix + name + ".weight", (width, 3072), 0)
         self._param(prefix + "wo.weight", (3072, 1536), 1)
         self._param(prefix + "o_norm.weight", (1536,), 0)
         self._param(prefix + "decay.A_log", (24,), 0)
@@ -193,7 +192,6 @@ class NemoChonkForCausalLM(BaseLLMModel):
 
     def load_state_dict(self, state_dict, **kwargs):
         self.reset_verify_graphs()
-        self._packs.clear()
         super().load_state_dict(state_dict, **kwargs)
         # These coefficients depend only on immutable weights. Rebuild them
         # on every load and keep the original checkpoint attributes intact.
@@ -207,20 +205,6 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._constants[name] = 1 - self.config.max_forget * (-w.float()).sigmoid()
             elif name.endswith("_decay_A_log"):
                 self._constants[name] = -w.float().exp()
-        if self.pack_gdp:
-            for block in self.config.blocks:
-                if block.sparse:
-                    continue
-                prefix = f"layers.{block.mixer}.attention."
-                names = [(prefix + n + ".weight").replace(".", "_") for n in _GDP_INPUTS]
-                weights = [getattr(self, name) for name in names]
-                widths = tuple(len(w) for w in weights)
-                # Local TP shards only. Keep checkpoint names as views, without
-                # retaining a second copy of all 32 projection banks in VRAM.
-                packed = torch.cat(weights)
-                for name, view in zip(names, packed.split(widths)):
-                    setattr(self, name, view)
-                self._packs[prefix] = packed, widths
 
     def reset_verify_graphs(self):
         self._graphs = {}
@@ -278,20 +262,17 @@ class NemoChonkForCausalLM(BaseLLMModel):
 
         # The six projections consume the same input. Retain the exact 32-row
         # GEMM geometry while doing the pad and copy only once per mixer.
-        padded = F.pad(x, (0, 0, 0, 32 - len(x))) if self.reuse_ops and len(x) < 32 else x
-        parts = None
+        padded = F.pad(x, (0, 0, 0, 32 - len(x))) if len(x) < 32 else x
+        bank = self.weight(p + "gdp_input.weight")
         if self.pack_gdp and self.reuse_ops and len(x) <= 4:
-            bank, widths = self._packs[p]
             values = F.linear(padded, bank)[:len(x)]
-            parts = dict(zip(_GDP_INPUTS, values.split(widths, dim=-1)))
-
-        def project(name):
-            if parts is not None:
-                return parts[name]
-            return self.linear(padded, p + name)[:len(x)]
+            parts = dict(zip(GDP_INPUTS, values.split(self._widths, dim=-1)))
+        else:
+            parts = {name: F.linear(padded, w)[:len(x)]
+                     for name, w in zip(GDP_INPUTS, bank.split(self._widths))}
 
         def conv(name):
-            raw = project("w" + name)
+            raw = parts["w" + name]
             if name not in history:
                 history[name] = raw.new_zeros(3, raw.size(-1))
             rows = torch.cat((history[name], raw))
@@ -303,8 +284,8 @@ class NemoChonkForCausalLM(BaseLLMModel):
         q = conv("q").view(-1, heads, 128)
         k = conv("k").view(-1, heads, 3, 128)
         v = conv("v").view(-1, heads, 3, 64)
-        beta = project("w_beta").float().view(-1, heads, 3).sigmoid()
-        dt = project("w_decay").float() + self.weight(p + "decay.dt_bias")
+        beta = parts["w_beta"].float().view(-1, heads, 3).sigmoid()
+        dt = parts["w_decay"].float() + self.weight(p + "decay.dt_bias")
         a = (self._constants[p.replace(".", "_") + "decay_A_log"] if self.reuse_ops
              else -self.weight(p + "decay.A_log").float().exp())
         decay = a * F.softplus(dt)
@@ -323,7 +304,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             use_qk_l2norm_in_kernel=True,
         )
         self._history[p] = history, state
-        gate = project("wo_gate").view(-1, heads, 64)
+        gate = parts["wo_gate"].view(-1, heads, 64)
         gated = y[0, 2::3].float() * F.silu(gate.float())
         norm = self.weight(p + "o_norm.weight").view(heads, 64)
         out = rms(gated, norm, self.config.rms_norm_eps)
