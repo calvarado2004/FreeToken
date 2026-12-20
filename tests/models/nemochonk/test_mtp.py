@@ -298,6 +298,49 @@ def _run(rank, path):
 
         # Use the unpopulated slot pool itself to avoid a second 5 GiB allocation.
         cache = engine.moe_offload_cache
+        if os.getenv("FREETOKEN_NANO_RESIDENT") == "1":
+            from freetoken.kernel.triton.nano import nano_weighted_sum
+            from freetoken.layers.quantization import QuantKind
+            from freetoken.models.nemochonk.weight import iter_expert_pieces
+
+            assert cache is None
+            # Cross every directory boundary with the original 8-way split as the oracle.
+            # Repeated IDs exercise both shared weight reads and the inverse permutation.
+            rows = []
+            ids = torch.arange(64, device=engine.device, dtype=torch.int32).repeat(10)
+            first = rank * 1024
+            checked = 0
+            for bank, expert, _, parts in iter_expert_pieces(path, config.model_config, QuantKind.MXFP4):
+                rows.append(parts)
+                if len(rows) < 64:
+                    continue
+                x = torch.randn((64, 768), device=engine.device, dtype=torch.bfloat16)
+                weights = torch.randn((64, 10), device=engine.device, dtype=torch.float32).softmax(-1)
+                ref = x.repeat_interleave(10, 0)
+                for role, n, k in (("up", 1024, 768), ("down", 768, 1024)):
+                    matrices = []
+                    for suffix, divisor in (("", 2), ("_scale", 32)):
+                        start = first // divisor
+                        sl = slice(start, start + 1024 // divisor)
+                        subset = [r[role + suffix] for r in rows]
+                        shard = [v[:, first:first + 1024] if role == "up" else v[:, :, sl] for v in subset]
+                        matrices.append(torch.cat(shard).transpose(1, 2).contiguous().to(engine.device))
+                    out = torch.empty((640, n), device=engine.device, dtype=torch.float32) if role == "down" else None
+                    ref = mxfp4_splitk_gemv_triton(ref, *matrices, None, ids, n, k, k, 8, out=out)
+                    if role == "up":
+                        ref = (16 * torch.tanh(ref.float() / 16)).bfloat16().relu().square()
+                expected = nano_weighted_sum(ref.view(64, 10, 768), weights)
+                routes = ids.view(64, 10) + expert - 63
+                layer = engine.model.experts[bank]
+                for t in (4, 64):
+                    actual = layer.routed_forward(x[:t], weights[:t], routes[:t], reduce=False)
+                    assert torch.equal(actual.view(torch.int32), expected[:t].view(torch.int32)), (rank, bank, expert, t)
+                checked += len(rows)
+                rows.clear()
+            assert checked == 14336
+            print(f"NANO_RESIDENT rank={rank} exact_experts={checked}", flush=True)
+            return
+        assert cache is not None
         banks = dict(zip(cache.bank_schema, cache.pool_bank_views(0)))
         cache.reset()
         for role in ("up", "down"):
@@ -463,6 +506,8 @@ def _run(rank, path):
 
     try:
         exercise_high_slots()
+        if os.getenv("FREETOKEN_NANO_RESIDENT") == "1":
+            torch.cuda.empty_cache()
         if os.getenv("NEMOCHONK_IO_AB"):
             compare_io()
         for i, (prompt, budget) in enumerate((

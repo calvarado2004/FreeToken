@@ -8,7 +8,9 @@ import subprocess
 from pathlib import Path
 
 
-def profile(name):
+def profile(name, resident=False):
+    if resident and name != "nemochonk-nano":
+        raise ValueError("resident packing is specific to Nano")
     root = Path(__file__).resolve().parents[1]
     if not (root / ".venv/bin/ft").is_file():
         raise RuntimeError("install FreeToken in this checkout first")
@@ -34,6 +36,8 @@ def profile(name):
         # ExecStop uses the same explicit kill as the GLM and Qwen units.
         print("SuccessExitStatus=SIGKILL 137")
         print("Environment=FREETOKEN_NANO_DRAFT_GRAPHS=1")
+        if resident:
+            print("Environment=FREETOKEN_NANO_RESIDENT=1")
     if name == "glm53-mtp":
         # Keep the existing KV floor. Let auto-sizing spend the extra VRAM on expert slots.
         print("Environment=MEMORY_RATIO=0.93")
@@ -43,6 +47,10 @@ def profile(name):
         if commands:
             print(key + "=")
             for command in commands:
+                if resident and key == "ExecStart":
+                    if command.count("--moe-cache-size 13500 ") != 1 or "--max-prefill-length 128 " not in command:
+                        raise ValueError("unexpected Nano base profile")
+                    command = command.replace("--moe-cache-size 13500 ", "--moe-cache-size 14336 ")
                 print(command.replace(original + "/", str(root) + "/"))
     for key, prefix in (("ExecStop", ""), ("ExecStopPost", "-")):
         print(key + "=")
@@ -52,4 +60,6 @@ def profile(name):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", choices=["qwen4", "glm53-mtp", "nemochonk-nano"])
-    profile(parser.parse_args().name)
+    parser.add_argument("--resident", action="store_true", help="pack all Nano TP4 experts on the GPUs")
+    args = parser.parse_args()
+    profile(args.name, args.resident)

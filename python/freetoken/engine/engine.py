@@ -804,7 +804,12 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
-        if is_offload_moe_strategy(config.moe_strategy):
+        if os.getenv("FREETOKEN_NANO_RESIDENT") == "1":
+            from freetoken.models.nemochonk.resident import load_resident
+
+            self.model.experts = load_resident(config)
+            logger.info_rank0("Nano TP4: 14336 packed target experts resident, no target offload cache")
+        elif is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
