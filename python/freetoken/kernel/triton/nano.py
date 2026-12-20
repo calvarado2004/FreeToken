@@ -5,6 +5,32 @@ import triton.language as tl
 
 
 @triton.jit
+def _residual_write(X, U, Retain, Write, Y, sx, sc, su, H: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * B + tl.arange(0, B)
+    update = tl.load(U + row * su + col).to(tl.float32)
+    for i in tl.static_range(3):
+        stream = tl.load(X + row * sx + i * sc + col).to(tl.float32)
+        r = tl.load(Retain + i)
+        w = tl.load(Write + i)
+        tl.store(Y + (row * 3 + i) * H + col, stream * r + update * w)
+
+
+def nano_residual_write(streams, update, retention, write):
+    # The first layer has a zero stream stride (expanded embeddings).
+    # Preserve the two rounded FP32 products before the sum.
+    t, n, h = streams.shape
+    assert n == 3 and h % 256 == 0 and update.shape == (t, h)
+    assert streams.stride(-1) == update.stride(-1) == 1
+    out = streams.new_empty((t, n, h), dtype=torch.float32)
+    _residual_write[(t, h // 256)](
+        streams, update, retention, write, out, streams.stride(0), streams.stride(1),
+        update.stride(0), h, 256, enable_fp_fusion=False,
+    )
+    return out
+
+
+@triton.jit
 def _norm(X, W, Out, stride, eps: tl.constexpr, H: tl.constexpr, HEADS: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     col = tl.arange(0, BLOCK)

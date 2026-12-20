@@ -101,6 +101,8 @@ class NanoOffloadMoE(OffloadMoELayer):
 class NemoChonkForCausalLM(BaseLLMModel):
     def __init__(self, config: NanoConfig):
         self.config = config
+        self.reuse_ops = os.getenv("FREETOKEN_NANO_REFERENCE_OPS") != "1"
+        self._constants = {}
         self.tp = get_parallel().tp
         self.experts = []
         self._history = {}
@@ -181,6 +183,21 @@ class NemoChonkForCausalLM(BaseLLMModel):
     def weight(self, name):
         return getattr(self, name.replace(".", "_"))
 
+    def load_state_dict(self, state_dict, **kwargs):
+        super().load_state_dict(state_dict, **kwargs)
+        # These coefficients depend only on immutable weights. Rebuild them
+        # on every load and keep the original checkpoint attributes intact.
+        self._constants.clear()
+        for name, w in self.state_dict().items():
+            if name.endswith("_read_logit"):
+                self._constants[name] = w.float().sigmoid()
+            elif name.endswith("_write_logit"):
+                self._constants[name] = 2 * w.float().sigmoid()
+            elif name.endswith("_retention_logit"):
+                self._constants[name] = 1 - self.config.max_forget * (-w.float()).sigmoid()
+            elif name.endswith("_decay_A_log"):
+                self._constants[name] = -w.float().exp()
+
     def reduce_rows(self, x):
         # The ring's chunk boundaries can change which rank is summed first
         # for a given channel when the row count changes. Fix the summation
@@ -206,12 +223,20 @@ class NemoChonkForCausalLM(BaseLLMModel):
             reader, norm = "wide_residual_readout", "norm"
         else:
             reader, norm = role + "_connection.reader", role + "_norm"
-        factors = self.weight(prefix + reader + ".read_logit").float().sigmoid()
+        key = prefix + reader + ".read_logit"
+        factors = (self._constants[key.replace(".", "_")] if self.reuse_ops
+                   else self.weight(key).float().sigmoid())
         x = (streams * factors[:, None]).sum(1)
         return rms(x, self.weight(prefix + norm + ".weight"), self.config.rms_norm_eps)
 
     def write(self, streams, update, prefix, role):
         writer = prefix + role + "_connection.writer."
+        if self.reuse_ops and streams.is_cuda:
+            from freetoken.kernel.triton.nano import nano_residual_write
+
+            key = writer.replace(".", "_")
+            return nano_residual_write(streams, update, self._constants[key + "discount_retention_logit"],
+                                       self._constants[key + "write_logit"])
         retention = 1 - self.config.max_forget * (-self.weight(writer + "discount.retention_logit").float()).sigmoid()
         write = 2 * self.weight(writer + "write_logit").float().sigmoid()
         return streams * retention[:, None] + update[:, None, :].float() * write[:, None]
@@ -222,8 +247,15 @@ class NemoChonkForCausalLM(BaseLLMModel):
         heads = 24 // self.tp.size
         history, state = self._history.get(p, ({}, None))
 
+        # The six projections consume the same input. Retain the exact 32-row
+        # GEMM geometry while doing the pad and copy only once per mixer.
+        padded = F.pad(x, (0, 0, 0, 32 - len(x))) if self.reuse_ops and len(x) < 32 else x
+
+        def project(name):
+            return self.linear(padded, p + name)[:len(x)]
+
         def conv(name):
-            raw = self.linear(x, p + "w" + name)
+            raw = project("w" + name)
             if name not in history:
                 history[name] = raw.new_zeros(3, raw.size(-1))
             rows = torch.cat((history[name], raw))
@@ -235,9 +267,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
         q = conv("q").view(-1, heads, 128)
         k = conv("k").view(-1, heads, 3, 128)
         v = conv("v").view(-1, heads, 3, 64)
-        beta = self.linear(x, p + "w_beta").float().view(-1, heads, 3).sigmoid()
-        dt = self.linear(x, p + "w_decay").float() + self.weight(p + "decay.dt_bias")
-        decay = -self.weight(p + "decay.A_log").float().exp() * F.softplus(dt)
+        beta = project("w_beta").float().view(-1, heads, 3).sigmoid()
+        dt = project("w_decay").float() + self.weight(p + "decay.dt_bias")
+        a = (self._constants[p.replace(".", "_") + "decay_A_log"] if self.reuse_ops
+             else -self.weight(p + "decay.A_log").float().exp())
+        decay = a * F.softplus(dt)
         if state is None:
             state = x.new_zeros((1, heads, 64, 128), dtype=torch.float32)
         steps = delta_steps(q, k, v, decay, beta)
@@ -253,7 +287,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
             use_qk_l2norm_in_kernel=True,
         )
         self._history[p] = history, state
-        gate = self.linear(x, p + "wo_gate").view(-1, heads, 64)
+        gate = project("wo_gate").view(-1, heads, 64)
         gated = y[0, 2::3].float() * F.silu(gate.float())
         norm = self.weight(p + "o_norm.weight").view(heads, 64)
         out = rms(gated, norm, self.config.rms_norm_eps)
@@ -294,9 +328,14 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._indices[slot] = x.new_empty((self.config.context_slots, 128))
             keys = self._indices[slot]
         keys[start:end] = norm(self.linear(x, idx + "wk"), "k_norm")
-        query = self.linear(norm(x, "q_input_norm"), idx + "wq_b").view(-1, 4, 128)
-        weights = self.linear(x, idx + "weights_proj")
-        indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
+        # Keep writing index keys from position zero. Queries and scores are
+        # disposable while all causal keys fit in the attention window.
+        if end <= self.config.index_topk and self.reuse_ops:
+            indices = None
+        else:
+            query = self.linear(norm(x, "q_input_norm"), idx + "wq_b").view(-1, 4, 128)
+            weights = self.linear(x, idx + "weights_proj")
+            indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
         # The paged cache writer takes one flat row per token, even for a single KV head.
         k = self.linear(x, p + "wk")
         v = self.linear(x, p + "wv")
@@ -331,7 +370,11 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 y = torch.cat(outputs).to(x.dtype)
             else:
                 scores = (q.float() @ keys_fp.T) * (256 ** -0.5)
-                scores.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+                if indices is not None:
+                    scores.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+                elif len(x) > 1:
+                    positions = torch.arange(end, device=x.device)
+                    scores.masked_fill_(positions[None, None, :] > positions[start:, None, None], -torch.inf)
                 y = (scores.softmax(-1) @ values_fp).to(x.dtype)
         else:
             y = qsa_sparse_paged_attention(

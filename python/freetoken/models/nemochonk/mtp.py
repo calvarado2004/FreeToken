@@ -52,6 +52,7 @@ class NanoDraft(NemoChonkForCausalLM):
 
     def __init__(self, path, target):
         self.config, self.tp = target.config, target.tp
+        self.reuse_ops = target.reuse_ops
         self._indices = {}
         device = target.weight("output.weight").device
         with checkpoint(path) as files:

@@ -8,6 +8,19 @@ import torch
 from freetoken.models.nemochonk.model import NemoChonkForCausalLM
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs Triton")
+@pytest.mark.parametrize("n,expanded", [(1, True), (4, False), (128, False)])
+def test_residual_write_exact(n, expanded):
+    from freetoken.kernel.triton.nano import nano_residual_write
+
+    x = torch.randn(n, 1 if expanded else 3, 3072, device="cuda").expand(-1, 3, -1)
+    y = torch.randn(n, 3072, device="cuda")
+    r = torch.rand(3, device="cuda")
+    w = torch.rand(3, device="cuda")
+    ref = x * r[:, None] + y[:, None, :] * w[:, None]
+    torch.testing.assert_close(nano_residual_write(x, y, r, w), ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("n", [1, 2, 3, 4])
 def test_commit_prefix(n):
     model = object.__new__(NemoChonkForCausalLM)
@@ -90,7 +103,7 @@ def _run(rank, path):
         engine.attn_backend.prepare_metadata(batch)
         return batch
 
-    def generate(prompt, uid, use_mtp, budget):
+    def generate(prompt, uid, use_mtp, budget, *, prefill_logits=None):
         ids = renderer.render_ids([{"role": "user", "content": prompt}], [], {"reasoning_effort": "low"})
         tensor = torch.tensor(ids, dtype=torch.int32)
         pool[0, :len(ids)] = tensor.to(engine.device)
@@ -99,7 +112,11 @@ def _run(rank, path):
             batch = batch_for(req, "prefill")
             if use_mtp:
                 batch.features = spec.feature_sink(batch)
-            first = engine.forward_logits(batch).argmax(-1)
+            scores = engine.forward_logits(batch)
+            if prefill_logits is not None:
+                prefill_logits.append(scores.cpu())
+            first = scores.argmax(-1)
+            del scores
             req.complete_one()
             if use_mtp:
                 spec.on_prefill(batch, first)
@@ -133,6 +150,22 @@ def _run(rank, path):
         if use_mtp:
             spec.release(req)
         return result
+
+    def compare_ops():
+        prompt = "List the integers from 1 through 200 separated by commas."
+        ref = None
+        for uid, fast in enumerate((False, True, True, False), 50):
+            engine.model.reuse_ops = spec.proposer.draft.reuse_ops = fast
+            logits = []
+            if rank == 0:
+                print(f"NANO_OPS uid={uid} optimized={fast}", flush=True)
+            tokens = generate(prompt, uid, True, 128, prefill_logits=logits)
+            if ref is None:
+                ref = logits, tokens
+            else:
+                torch.testing.assert_close(logits, ref[0], rtol=0, atol=0)
+                assert tokens == ref[1]
+        engine.model.reuse_ops = spec.proposer.draft.reuse_ops = True
 
     def exercise_high_slots():
         from freetoken.kernel import mxfp4_splitk_gemv_triton
@@ -334,6 +367,8 @@ def _run(rank, path):
                     print(f"NANO_MTP first changed residuals {sorted(first, key=lambda row: row[0])[:6]}")
             traces.clear()
             assert base == mtp
+        if os.getenv("NEMOCHONK_OPS_AB"):
+            compare_ops()
         if long:
             exercise_long()
     finally:

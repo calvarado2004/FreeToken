@@ -49,6 +49,10 @@ Nano uses the decode slot cache during prefill on a single sharded GPU pool. It 
 
 Add `NEMOCHONK_IO_AB=1` to the TP4 MTP test above to compare both policies. It warms both paths, resets the GPU expert map per run and reverses the order for the second prompt. The test checks exact chunk-end logits and generated IDs. It counts sharded expert payload per GPU, excluding communication and PCIe protocol overhead.
 
+## Decode operations
+
+The target precomputes FP32 residual coefficients and the GDP decay constant at weight load. Each GDP mixer pads its input once for six projections. The three residual writes share one kernel with separate rounded FP32 products and addition. Through position 2,048 all causal keys qualify, so the target and draft skip scoring projections while still writing every index key. Set `FREETOKEN_NANO_REFERENCE_OPS=1` to use the previous operations. Add `NEMOCHONK_OPS_AB=1` to the long MTP test to compare prefill logits, generated IDs and decode rates in alternating order.
+
 ## Long sessions
 
 Each GPU owns the full BF16 keys, values and index for two of the eight target attention layers. The other layers retain their first 8,192 positions plus three speculative rows locally. For longer inputs each owner processes queries for all 16 heads and shares the attention output with the other ranks. Draft KV stays local on each GPU. The selector tiles queries in groups of 16 and evaluates every historical key before top-k selection.
