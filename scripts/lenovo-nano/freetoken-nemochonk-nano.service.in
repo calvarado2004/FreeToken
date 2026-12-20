@@ -17,8 +17,8 @@ Environment=CUDAHOSTCXX=/usr/bin/g++-15
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@TREE@/.venv/bin/ft serve --model-path @HOME@/models/NemoChonk-Nano-95B-A7B-Preview \
     --host @ADDRESS@ --port 8081 --ssl-certfile @CERTDIR@/fullchain.pem --ssl-keyfile @CERTDIR@/privkey.pem \
-    --gpu 0,1,2,3 --tp-size 4 --moe-strategy offload --moe-host-pool numa --moe-cache-size 10000 \
-    --expert-load serial --max-running-requests 1 --max-seq-len-override 8192 --num-tokens 8192 \
+    --gpu 0,1,2,3 --tp-size 4 --moe-strategy offload --moe-host-pool numa --moe-cache-size 12000 \
+    --expert-load serial --max-running-requests 1 --max-seq-len-override 500003 --num-tokens 500032 \
     --speculative-algorithm mtp --speculative-num-steps 3 --enable-timings-report \
     --max-prefill-length 128 --cache-type naive --attention-backend triton --dtype bfloat16 --text-model-only
 ExecStartPost=/usr/bin/python3 @TREE@/scripts/lenovo-nano/ready.py https://@TLSNAME@:8081/health

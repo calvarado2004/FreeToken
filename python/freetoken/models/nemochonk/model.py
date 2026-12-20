@@ -21,6 +21,20 @@ def route(logits, bias, count, scale):
 
 def sparse_indices(q, keys, weights, start, topk):
     length = keys.size(0)
+    # Keep the full history. Bound the temporary score matrix by dividing
+    # queries into tiles, so top-k never competes across separate key ranges.
+    if length > 8192 and q.is_cuda and q.dtype == keys.dtype == torch.bfloat16:
+        positions = torch.arange(length, device=keys.device, dtype=torch.int32)
+        selected = []
+        for i in range(0, len(q), 16):
+            tile = q[i:i + 16]
+            scores = torch.mm(tile.flatten(0, 1), keys.T, out_dtype=torch.float32)
+            scores.relu_().view(len(tile), 4, length).mul_(weights[i:i + 16].float()[:, :, None])
+            total = scores.view(len(tile), 4, length).sum(1)
+            del scores
+            future = positions[None] > positions[start + i:start + i + len(tile), None]
+            selected.append(total.masked_fill_(future, -torch.inf).topk(topk, sorted=False).indices.int())
+        return torch.cat(selected)
     positions = torch.arange(length, device=keys.device)
     future = positions[None, :] > positions[start:, None]
     if length <= topk:
@@ -212,6 +226,24 @@ class NemoChonkForCausalLM(BaseLLMModel):
         return self.reduce_rows(self.linear(out.flatten(1), p + "wo", fp32=True))
 
     def sparse(self, x, p, slot, start, ctx):
+        end = start + len(x)
+        pool = ctx.kv_cache if ctx is not None and self.config.context_slots > 8192 else None
+        q = self.linear(x, p + "wq").view(len(x), -1, 256)
+        if pool is not None and self.tp.size > 1 and pool.distributed(start, end, ctx.batch.phase):
+            # Only the owning rank scans the full index and reads KV. Exchange
+            # queries and attention outputs, never historical keys or values.
+            full = self.tp.all_gather(q).view(self.tp.size, len(x), -1, 256)
+            if slot % self.tp.size == self.tp.rank:
+                all_q = full.transpose(0, 1).reshape(len(x), 16, 256).contiguous()
+                y = self.attend(x, p, slot, start, ctx, pool, all_q).float().contiguous()
+            else:
+                y = x.new_zeros((len(x), 16, 256), dtype=torch.float32)
+            y = self.tp.all_reduce(y).chunk(self.tp.size, dim=1)[self.tp.rank].to(x.dtype)
+        else:
+            y = self.attend(x, p, slot, start, ctx, pool, q)
+        return self.reduce_rows(self.linear(y.flatten(1), p + "wo", fp32=True))
+
+    def attend(self, x, p, slot, start, ctx, pool, q):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
         idx = p + "indexer."
@@ -221,18 +253,23 @@ class NemoChonkForCausalLM(BaseLLMModel):
             return F.layer_norm(y, (y.size(-1),), self.weight(idx + name + ".weight"),
                                 self.weight(idx + name + ".bias"), self.config.index_eps)
 
-        if slot not in self._indices:
-            self._indices[slot] = x.new_empty((self.config.rotary_config.max_position, 128))
-        keys = self._indices[slot]
+        if pool is not None:
+            keys_kv, values_kv, keys = pool.layers[slot]
+        else:
+            if slot not in self._indices:
+                self._indices[slot] = x.new_empty((self.config.context_slots, 128))
+            keys = self._indices[slot]
         keys[start:end] = norm(self.linear(x, idx + "wk"), "k_norm")
         query = self.linear(norm(x, "q_input_norm"), idx + "wq_b").view(-1, 4, 128)
         weights = self.linear(x, idx + "weights_proj")
         indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
-        q = self.linear(x, p + "wq").view(len(x), -1, 256)
         # The paged cache writer takes one flat row per token, even for a single KV head.
         k = self.linear(x, p + "wk")
         v = self.linear(x, p + "wv")
-        if ctx is None:
+        if pool is not None:
+            keys_kv[start:end], values_kv[start:end] = k, v
+            table = pool.positions[:, :end]
+        elif ctx is None:
             keys_kv, values_kv, positions = self._draft_kv
             keys_kv[start:end], values_kv[start:end] = k, v
             table = positions[:, :end]
@@ -265,7 +302,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 q, keys_kv.view(-1, 1, 1, 256), values_kv.view(-1, 1, 1, 256),
                 indices, table.int(), q.new_zeros(len(x), dtype=torch.int32),
             )
-        return self.reduce_rows(self.linear(y.flatten(1), p + "wo", fp32=True))
+        return y
 
     def dense_partial(self, x, p):
         clamp = self.config.clamp

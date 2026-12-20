@@ -2165,7 +2165,8 @@ def _adjust_config(config: EngineConfig):
         if config.dtype != torch.bfloat16 or config.kv_format.quantized:
             raise ValueError("NemoChonk requires BF16 weights and KV")
         if config.max_seq_len > model_config.rotary_config.max_position:
-            raise ValueError("NemoChonk's eager indexer supports at most 8192 tokens")
+            raise ValueError("NemoChonk exceeds the supported context including speculative slots")
+        object.__setattr__(model_config, "context_slots", config.max_seq_len)
         if config.speculative_algorithm not in (None, "mtp") or config.moe_cpu_layers or config.moe_strategy not in ("auto", "offload", "fused"):
             raise ValueError("NemoChonk supports GPU decode with MXFP4 experts and optional MTP")
         if config.tp_info.size > 1:

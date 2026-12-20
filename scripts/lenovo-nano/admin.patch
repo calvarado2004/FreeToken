@@ -10,7 +10,7 @@
 +        description=(
 +            "Mistral’s 95B model activates 7B parameters per token. Four RTX A4000s "
 +            "share MXFP4 experts through two NUMA-local memory banks. "
-+            "Experimental text chat with one request at a time, an 8,192-token context "
++            "Experimental text chat with three-token MTP, one request at a time, a 500,000-token context "
 +            "and low, high or max reasoning effort. Images and tools are unavailable."
 +        ),
 +        service=FREETOKEN_NANO_SERVICE,

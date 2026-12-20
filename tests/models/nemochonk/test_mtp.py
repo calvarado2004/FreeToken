@@ -23,6 +23,19 @@ def test_commit_prefix(n):
     torch.testing.assert_close(state, states[n - 1:n])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU BF16 matmul")
+def test_tiled_selector_retains_old_keys_and_masks_future():
+    from freetoken.models.nemochonk.model import sparse_indices
+
+    keys = torch.zeros((9001, 128), dtype=torch.bfloat16, device="cuda")
+    keys[0, 0] = 80
+    keys[-17:, 0] = torch.arange(1, 18, device="cuda")
+    q = torch.ones(17, 4, 128, dtype=keys.dtype, device="cuda")
+    weights = torch.ones(17, 4, dtype=keys.dtype, device="cuda")
+    positions = sparse_indices(q, keys, weights, 8984, 2)
+    assert positions.sort(dim=1).values.tolist() == [[0, 8984 + i] for i in range(17)]
+
+
 @torch.inference_mode()
 def _run(rank, path):
     from freetoken.core import Batch, Req, SamplingParams
@@ -33,10 +46,12 @@ def _run(rank, path):
     from freetoken.tokenizer.renderers import select_renderer
     from freetoken.utils.hf import load_tokenizer
 
+    long = bool(os.getenv("NEMOCHONK_LONG"))
+    slots = 500003 if long else 8192
     config = EngineConfig(
         path, DistributedInfo(rank, 4), torch.bfloat16, moe_strategy="offload",
-        moe_host_pool="numa", expert_load="serial", moe_cache_size=10000,
-        max_running_req=1, max_seq_len_override=8192, num_token_override=8192,
+        moe_host_pool="numa", expert_load="serial", moe_cache_size=12000 if long else 10000,
+        max_running_req=1, max_seq_len_override=slots, num_token_override=500032 if long else slots,
         attention_backend="triton", distributed_timeout=600,
         speculative_algorithm="mtp", speculative_num_steps=3,
     )
@@ -44,8 +59,8 @@ def _run(rank, path):
     renderer = select_renderer(tokenizer)
     engine = Engine(config)
     page = engine.page_table[0]
-    page[:8192] = torch.arange(8192, dtype=torch.int32, device=engine.device)
-    pool = torch.empty((1, 8192), dtype=torch.int32, device=engine.device)
+    page[:slots] = torch.arange(slots, dtype=torch.int32, device=engine.device)
+    pool = torch.zeros((1, slots), dtype=torch.int32, device=engine.device)
     spec = engine.spec
     traces = {}
     if os.getenv("NEMOCHONK_TRACE_ROWS"):
@@ -116,6 +131,49 @@ def _run(rank, path):
             spec.release(req)
         return result
 
+    def exercise_long():
+        # Allocate and touch the entire history. This checks addressing and memory at
+        # the limit with synthetic KV, without claiming a half-million-token quality test.
+        assert engine.max_seq_len == config.advertised_context == 500000
+        draft = spec.proposer.draft
+        cache = engine.kv_cache
+        for i, (keys, values, index) in enumerate(cache.layers):
+            assert len(keys) == (500033 if i % 4 == rank else 8195)
+            keys.zero_()
+            values.zero_()
+            index.normal_()
+        for t in draft._draft_kv[:2]:
+            t.zero_()
+        draft._indices[0].normal_()
+        for end in (8191, 8192, 499999):
+            start = end - 128
+            req = Req(torch.zeros(end, dtype=torch.int32), 0, start, 4, 99, SamplingParams(), None)
+            engine.model._uid = req.uid
+            engine.model._history.clear()
+            engine.model._offset = start
+            spec.proposer.uid = req.uid
+            spec.proposer.start = start - 1
+            spec.proposer.tail = torch.zeros(1, 3072, dtype=torch.bfloat16, device=engine.device)
+            batch = batch_for(req, "prefill")
+            batch.features = spec.feature_sink(batch)
+            logits = engine.forward_logits(batch)
+            assert torch.isfinite(logits).all()
+            first = logits.argmax(-1)
+            req.complete_one()
+            spec.on_prefill(batch, first)
+            pool[0, end] = first[0]
+            req.widen_pending(3)
+            spec.propose_into([req], pool)
+            batch = batch_for(req, "verify")
+            batch.features = spec.feature_sink(batch)
+            logits = engine.forward_logits(batch)
+            assert logits.shape == (4, 262144) and torch.isfinite(logits).all()
+            assert engine.model._offset == end + 4
+            spec.release(req)
+            torch.cuda.synchronize()
+            print(f"NANO_LIMIT rank={rank} end={end+4} free_MiB={torch.cuda.mem_get_info()[0]//2**20} "
+                  f"peak_reserved_MiB={torch.cuda.max_memory_reserved()//2**20}", flush=True)
+
     try:
         for i, (prompt, budget) in enumerate((
             ("What is two plus two?", 96),
@@ -145,6 +203,8 @@ def _run(rank, path):
                     print(f"NANO_MTP first changed residuals {sorted(first, key=lambda row: row[0])[:6]}")
             traces.clear()
             assert base == mtp
+        if long:
+            exercise_long()
     finally:
         engine.shutdown()
 

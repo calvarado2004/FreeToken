@@ -67,7 +67,7 @@ class NanoDraft(NemoChonkForCausalLM):
                 setattr(self, name.replace(".", "_"), t.contiguous().to(device=device, dtype=dtype))
             self.experts = [DraftExperts(files, self.tp, device, self.config)]
         self._target = target
-        length = self.config.rotary_config.max_position
+        length = self.config.context_slots
         k = torch.empty(length, 256, dtype=torch.bfloat16, device=device)
         self._draft_kv = k, torch.empty_like(k), torch.arange(length, device=device, dtype=torch.int32)[None]
 

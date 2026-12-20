@@ -56,6 +56,7 @@ class NanoConfig(ModelConfig):
     clamp: float = 16.0
     index_topk: int = 2048
     index_eps: float = 1e-6
+    context_slots: int = 8192
 
     @property
     def num_moe_layers(self):
@@ -83,7 +84,7 @@ def parse_config(hf):
     if (len(spec), len(sparse), sum(b.bank is not None for b in spec)) != (40, 8, 28):
         raise ValueError("unexpected Nano hybrid_layer_pattern")
     # NoPE uses no rotary channels. Bound the eager indexer and state allocation.
-    rope = RotaryConfig(hf.head_dim, 0, min(8192, hf.max_position_embeddings), hf.rope_theta, None)
+    rope = RotaryConfig(hf.head_dim, 0, min(500003, hf.max_position_embeddings), hf.rope_theta, None)
     return NanoConfig(
         num_layers=len(spec), num_qo_heads=hf.n_heads, num_kv_heads=1, head_dim=hf.head_dim,
         hidden_size=hf.dim, vocab_size=hf.vocab_size, intermediate_size=hf.hidden_dim,
