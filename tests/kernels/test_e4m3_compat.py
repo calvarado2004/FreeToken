@@ -41,6 +41,25 @@ def _native_cc() -> bool:
     return torch.cuda.get_device_capability() >= (8, 9)
 
 
+def test_emulated_negative_underflow_preserves_zero_sign():
+    import triton
+    import triton.language as tl
+
+    from freetoken.kernel.triton.e4m3_compat import e4m3_f32_to_u8, round_e4m3
+
+    @triton.jit
+    def encode(x, out):
+        i = tl.arange(0, 1024)
+        tl.store(out + i, e4m3_f32_to_u8(round_e4m3(tl.load(x + i))))
+
+    # Include both signed zeros, the exact half-step and the subnormal boundary.
+    a = torch.arange(512, dtype=torch.float32) / 16384
+    x = torch.cat((a, -a))
+    out = torch.empty(1024, device="cuda", dtype=torch.uint8)
+    encode[(1,)](x.cuda(), out)
+    assert torch.equal(out.cpu(), x.to(FP8).view(torch.uint8))
+
+
 @pytest.mark.skipif(torch.version.hip is None, reason="needs ROCm")
 def test_rocm_host_and_compile_time_native_gates_match():
     """The host wrapper and Triton constexpr must choose the same buffer ABI."""

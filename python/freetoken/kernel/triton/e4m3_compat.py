@@ -18,9 +18,8 @@ signature-invariant kernels (``_act_quant_inplace_kernel``).
 
 The primitives are validated bit-exact against the native fp8 unit on H100 (all
 254 non-NaN codes; 2.1M adversarial rounding samples covering every grid
-midpoint, the subnormal range and the 2^-6 boundary). Known deviations: the NaN
-codes 0x7F/0xFF decode to +-480 (checkpoints never store NaN weights), and
-``round_e4m3(-0.0)`` returns +0.0.
+midpoint, the subnormal range and the 2^-6 boundary). The NaN codes 0x7F/0xFF
+decode to +-480 (checkpoints never store NaN weights).
 """
 
 from __future__ import annotations
@@ -144,6 +143,9 @@ def round_e4m3(x):
     lsb = (b >> 20) & 1
     y_norm = ((b + 524287 + lsb) & 0xFFF00000).to(tl.float32, bitcast=True)
     y_sub = (x + 24576.0) - 24576.0
+    # Exact cancellation produces +0. Restore the input sign for tiny negative
+    # values, including the halfway case that rounds to the even zero code.
+    y_sub = (y_sub.to(tl.uint32, bitcast=True) | (b & 0x80000000)).to(tl.float32, bitcast=True)
     return tl.where(tl.abs(x) >= 0.015625, y_norm, y_sub)
 
 
