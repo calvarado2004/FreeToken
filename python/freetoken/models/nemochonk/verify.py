@@ -58,7 +58,8 @@ class VerifySection:
         # Distinct storage for input and output allows the previous committed
         # prefix to point into the output buffers until this copy is enqueued.
         sources = list(_inputs(streams, attention, history, self.keys))
-        torch._foreach_copy_(self.inputs, sources)
+        for dest, src in zip(self.inputs, sources):
+            dest.copy_(src)
         self.graph.replay()
         history.update(self.history)
         return self.output

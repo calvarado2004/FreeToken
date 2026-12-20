@@ -78,6 +78,35 @@ def _run(rank, path):
     page[:slots] = torch.arange(slots, dtype=torch.int32, device=engine.device)
     pool = torch.zeros((1, slots), dtype=torch.int32, device=engine.device)
     spec = engine.spec
+    if os.getenv("NEMOCHONK_CHECK_REPLAY"):
+        from freetoken.models.nemochonk.verify import VerifySection
+
+        model = engine.model
+        replay = VerifySection.replay
+        checked = {}
+
+        def check(section, streams, attention, history):
+            i = next(i for i, g in model._graphs.items() if g is section)
+            if checked.get(i, 0) >= 3:
+                return replay(section, streams, attention, history)
+            checked[i] = checked.get(i, 0) + 1
+            saved = {p: ({k: t.clone() for k, t in history[p][0].items()}, history[p][1].clone())
+                     for p in section.keys}
+            out = replay(section, streams, attention, history)
+            model._history = saved
+            try:
+                expected = model._section(model._sections[i], streams, attention, True)
+            finally:
+                model._history = history
+            actual = {p: history[p] for p in section.keys}
+            if rank == 0:
+                print(f"NANO_CHECK section={i} step={checked[i]} finite={out.isfinite().all().item()} "
+                      f"err={(out - expected).abs().max().item()}", flush=True)
+            torch.testing.assert_close(actual, saved, rtol=0, atol=0)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            return out
+
+        VerifySection.replay = check
     traces = {}
     if os.getenv("NEMOCHONK_TRACE_ROWS"):
         engine.model.graph_verify = False

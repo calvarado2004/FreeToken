@@ -1664,6 +1664,10 @@ class Engine:
         )
 
     def shutdown(self) -> None:
+        # Nano's section graphs retain NCCL collectives even with the generic
+        # graph runner disabled. Release them before closing the communicator.
+        if getattr(self.config.model_config, "model_type", None) == "nemochonk":
+            self.model.reset_verify_graphs()
         self.graph_runner.destroy_cuda_graphs()
         destroy_parallel_state()
         torch.distributed.destroy_process_group()

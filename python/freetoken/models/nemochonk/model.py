@@ -207,6 +207,8 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._constants[name] = -w.float().exp()
 
     def reset_verify_graphs(self):
+        for section in getattr(self, "_graphs", {}).values():
+            section.graph.reset()
         self._graphs = {}
         self._graph_pool = None
         self._warm = False
