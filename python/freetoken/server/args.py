@@ -39,6 +39,8 @@ def _nvfp4_entry(value: str) -> str:
 class ServerArgs(SchedulerConfig):
     server_host: str = "127.0.0.1"
     server_port: int = 1919
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
     # kept out of repr: parse_args logs the whole ServerArgs
     api_key: str | None = field(default=None, repr=False)
     num_tokenizer: int = 0
@@ -433,6 +435,8 @@ def parse_args(
         help="The port number for the server to listen on.",
     )
 
+    parser.add_argument("--ssl-certfile", help="PEM certificate chain for HTTPS, paired with --ssl-keyfile.")
+    parser.add_argument("--ssl-keyfile", help="PEM private key for HTTPS, paired with --ssl-certfile.")
     parser.add_argument(
         "--api-key",
         type=str,
@@ -1115,6 +1119,15 @@ def parse_args(
     # resolve some arguments
     run_shell |= kwargs.pop("shell_mode")
     kwargs["shell_mode"] = run_shell
+    if bool(kwargs["ssl_certfile"]) != bool(kwargs["ssl_keyfile"]):
+        parser.error("--ssl-certfile and --ssl-keyfile must be provided together")
+    if run_shell and kwargs["ssl_certfile"]:
+        parser.error("TLS is not supported with --shell-mode")
+    for option in ("ssl_certfile", "ssl_keyfile"):
+        if kwargs[option]:
+            kwargs[option] = os.path.expanduser(kwargs[option])
+            if not os.path.isfile(kwargs[option]) or not os.access(kwargs[option], os.R_OK):
+                parser.error(f"cannot read {option}")
     if run_shell:
         kwargs["cuda_graph_max_bs"] = 1
         kwargs["max_running_req"] = 1

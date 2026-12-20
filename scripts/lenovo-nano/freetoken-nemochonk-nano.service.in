@@ -1,0 +1,30 @@
+[Unit]
+Description=FreeToken NemoChonk Nano 95B A7B Preview on four GPUs
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@TREE@/.venv/bin/ft
+ConditionPathExists=@HOME@/models/NemoChonk-Nano-95B-A7B-Preview/params.json
+
+[Service]
+Type=exec
+User=@USER@
+WorkingDirectory=@TREE@
+Environment=HOME=@HOME@
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CC=/usr/bin/gcc-15
+Environment=CXX=/usr/bin/g++-15
+Environment=CUDAHOSTCXX=/usr/bin/g++-15
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@TREE@/.venv/bin/ft serve --model-path @HOME@/models/NemoChonk-Nano-95B-A7B-Preview \
+    --host @ADDRESS@ --port 8081 --ssl-certfile @CERTDIR@/fullchain.pem --ssl-keyfile @CERTDIR@/privkey.pem \
+    --gpu 0,1,2,3 --tp-size 4 --moe-strategy offload --moe-host-pool numa --moe-cache-size 10000 \
+    --expert-load serial --max-running-requests 1 --max-seq-len-override 8192 --num-tokens 8192 \
+    --max-prefill-length 128 --cache-type naive --attention-backend triton --dtype bfloat16 --text-model-only
+ExecStartPost=/usr/bin/python3 @TREE@/scripts/lenovo-nano/ready.py https://@TLSNAME@:8081/health
+TimeoutStartSec=270
+TimeoutStopSec=120
+KillMode=control-group
+SuccessExitStatus=SIGTERM SIGINT
+Restart=no
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity

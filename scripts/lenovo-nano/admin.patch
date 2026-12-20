@@ -1,0 +1,67 @@
+--- a/app.py
++++ b/app.py
+@@ -100,0 +101 @@
++FREETOKEN_NANO_SERVICE = "freetoken-nemochonk-nano.service"
+@@ -131,0 +133,11 @@
++    ),
++    "freetoken-nemochonk-nano": Profile(
++        key="freetoken-nemochonk-nano",
++        name="NemoChonk Nano 95B-A7B Preview · FreeToken",
++        description=(
++            "Mistral’s 95B model activates 7B parameters per token. Four RTX A4000s "
++            "share MXFP4 experts through two NUMA-local memory banks. "
++            "Experimental text chat with one request at a time, an 8,192-token context "
++            "and low, high or max reasoning effort. Images and tools are unavailable."
++        ),
++        service=FREETOKEN_NANO_SERVICE,
+@@ -718,0 +731 @@
++    "mistral-5-nano.gif": "image/gif",
+@@ -3326,0 +3340 @@
++    "nemochonk": {"temperature": 1.0, "top_p": 1.0},
+@@ -3995,0 +4010,16 @@
++    #profile-cards .card-inner {
++      display: flex;
++      flex-direction: column;
++      height: 100%;
++    }
++
++    #profile-cards .card-top { flex: 1; }
++    .nano-mascot {
++      display: block;
++      width: 116px;
++      height: 116px;
++      margin: 4px auto 14px;
++      object-fit: contain;
++      image-rendering: pixelated;
++    }
++
+@@ -4984,0 +5015 @@
++      if (name.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
+@@ -5240,0 +5272,3 @@
++            ${profile.key === "freetoken-nemochonk-nano"
++              ? '<img class="nano-mascot" src="/static/brand/mistral-5-nano.gif" alt="Mistral Nano" width="116" height="116"/>'
++              : ""}
+@@ -8378,0 +8413 @@
++      if (value.includes("nemochonk")) return "/static/brand/mistral-5-nano.gif";
+--- a/test_app.py
++++ b/test_app.py
+@@ -23,0 +24 @@
++    FREETOKEN_NANO_SERVICE,
+@@ -113 +114,7 @@
+-        self.assertEqual(set(PROFILES.keys()), {"freetoken-glm53-mtp", "freetoken-qwen4"})
++        self.assertEqual(set(PROFILES.keys()), {"freetoken-glm53-mtp", "freetoken-qwen4", "freetoken-nemochonk-nano"})
++
++    def test_nano_profile(self) -> None:
++        self.assertEqual(PROFILES["freetoken-nemochonk-nano"].service, "freetoken-nemochonk-nano.service")
++        for page in (HTML, CHAT_HTML):
++            self.assertIn("/static/brand/mistral-5-nano.gif", page)
++        self.assertIn('class="nano-mascot"', HTML)
+@@ -139 +146 @@
+-        self.assertEqual(units, [FREETOKEN_GLM53_MTP_SERVICE, FREETOKEN_QWEN4_SERVICE])
++        self.assertEqual(units, [FREETOKEN_GLM53_MTP_SERVICE, FREETOKEN_QWEN4_SERVICE, FREETOKEN_NANO_SERVICE])
+@@ -342 +349 @@
+-        self.assertEqual(len(state["profiles"]), 2)
++        self.assertEqual(len(state["profiles"]), 3)
+@@ -635 +642 @@
+-        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg"})
++        self.assertEqual(set(BRAND_IMAGES), {"qwen.svg", "z-icon.svg", "mistral-5-nano.gif"})
