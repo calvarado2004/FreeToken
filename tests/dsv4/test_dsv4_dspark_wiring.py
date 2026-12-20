@@ -166,7 +166,7 @@ class TestMHCBoundsLargePrefillResiduals:
     def test_target_and_drafter_use_the_fused_inv_rms(self):
         model = (PKG / "models" / "deepseek_v4" / "model.py").read_text()
         dspark = (PKG / "models" / "deepseek_v4" / "dspark.py").read_text()
-        assert "inv_rms(x2d, self.norm_eps)" in model
+        assert "inv_rms(src, eps)" in model
         assert "inv_rms(x2d, self.norm_eps)" in dspark
         norm = (PKG / "kernel" / "triton" / "dsv4" / "norm.py").read_text()
         assert "def _inv_rms_kernel" in norm

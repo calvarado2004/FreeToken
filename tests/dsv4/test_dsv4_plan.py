@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from freetoken.distributed import ParallelGroup, parallel_state, shard_weights
+from freetoken.distributed import DistributedInfo, ParallelGroup, info, parallel_state
+from freetoken.models.deepseek_v4.parallel import shard
 from freetoken.models.deepseek_v4.args import DeepseekV4Args
 from freetoken.models.deepseek_v4.attention import Attention
 from freetoken.models.deepseek_v4.config import validate_parallel
@@ -20,7 +21,7 @@ ARGS = DeepseekV4Args(
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_head_split_tensors_keep_each_ranks_heads_together(tp):
+def test_head_split_tensors_keep_each_ranks_heads_together(tp, monkeypatch):
     a = ARGS
     heads_per_group = a.n_heads // a.o_groups
     # every row (or wo_b column) holds the head or output group it belongs to
@@ -35,9 +36,10 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp):
         cfg = SimpleNamespace(dsv4_args=a)
         group = ParallelGroup(rank, tp)
         validate_parallel(group, cfg)
+        monkeypatch.setattr(info, "_TP_INFO", DistributedInfo(rank, tp))
         with parallel_state(tp=group):
             attn = Attention(0, a)
-        cut = dict(shard_weights(attn, full.items(), group))
+        cut = {k: shard(t, 1 if k == "wo_b.weight" else 0) for k, t in full.items()}
 
         assert cut["wq_b.weight"].shape == attn.wq_b.weight.shape
         assert cut["attn_sink"].shape == attn.attn_sink.shape

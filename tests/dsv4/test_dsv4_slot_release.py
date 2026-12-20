@@ -53,6 +53,7 @@ def _manager(page_size=1, capacity=64):
 
     m = CacheManager.__new__(CacheManager)
     m.page_size = page_size
+    m.windows = (capacity,)
     m.swa_paged = True
     m.is_swa = True
     m.swa_pool = _Pool()

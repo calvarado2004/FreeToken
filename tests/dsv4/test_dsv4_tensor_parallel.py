@@ -51,7 +51,7 @@ def _shapes(args: DeepseekV4Args, tp: int, rank: int = 0) -> dict[str, tuple[int
 
     with torch.device("meta"):
         model = Transformer(args)
-    return {n: tuple(p.shape) for n, p in model.named_parameters()}
+    return {n: tuple(p.shape) for n, p in model.state_dict().items()}
 
 
 @pytest.fixture(autouse=True)

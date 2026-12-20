@@ -287,7 +287,7 @@ class Scheduler(SchedulerIOMixin):
         # step's input preparation (valid_ctx_end = ctx_end - num_rejected in its
         # dflash kernel). Without that correction the only correct option is to drain
         # first, which costs the overlap but not the answer.
-        if self._speculative is not None and last_data is not None:
+        if last_data is not None and getattr(self, "_speculative", None) is not None:
             self.stream.wait_stream(self.engine.stream)
             self._process_last_data(last_data)
             self._flush_abort_acks()

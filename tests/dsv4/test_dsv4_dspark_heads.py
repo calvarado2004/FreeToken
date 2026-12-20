@@ -61,7 +61,7 @@ class TestMarkovHead:
         # The head's entire purpose is to condition on the previous token; a bias that
         # ignores it would leave the drafter proposing the same continuation everywhere.
         head = MarkovHead(_args())
-        torch.nn.init.normal_(head.markov_w1.weight)
+        torch.nn.init.normal_(head.markov_w1)
         torch.nn.init.normal_(head.markov_w2)
         a = head.bias(head.embed(torch.tensor([1])))
         b = head.bias(head.embed(torch.tensor([2])))
@@ -71,14 +71,14 @@ class TestMarkovHead:
 class TestConfidenceHead:
     def test_it_scores_one_value_per_position(self):
         head = ConfidenceHead(_args())
-        out = head(torch.randn(4, DIM), torch.randn(4, RANK))
+        out = head.forward(torch.randn(4, DIM), torch.randn(4, RANK))
         assert out.shape == (4,)
 
     def test_scores_are_probabilities(self):
         # Equation 7 defines a probability consumed by the load-aware scheduler.
         head = ConfidenceHead(_args())
         torch.nn.init.normal_(head.proj, std=10.0)  # push the pre-sigmoid range wide
-        out = head(torch.randn(16, DIM), torch.randn(16, RANK))
+        out = head.forward(torch.randn(16, DIM), torch.randn(16, RANK))
         assert bool((out >= 0).all() and (out <= 1).all())
 
     def test_it_consumes_both_the_hidden_and_the_markov_embedding(self):
@@ -113,7 +113,6 @@ class TestSequentialMarkovStage:
             is_greedy = True
 
         drafter = DSparkDrafter.__new__(DSparkDrafter)
-        torch.nn.Module.__init__(drafter)
         drafter.markov_head = _Markov()
         drafter.confidence_head = _Confidence()
         base = torch.full((1, 3, VOCAB), -10.0)
@@ -145,7 +144,7 @@ class TestDraftHeadNormalization:
         from freetoken.models.deepseek_v4.dspark import DSparkDrafter
 
         body = inspect.getsource(DSparkDrafter.propose)
-        assert "target_logits_fn(self.norm(head_hidden))" in body
+        assert "target_logits_fn(self.norm.forward(head_hidden))" in body
 
 
 class TestContextKvPositions:
@@ -204,7 +203,6 @@ class TestBlockInputIds:
         from freetoken.models.deepseek_v4.dspark import DSparkDrafter
 
         d = DSparkDrafter.__new__(DSparkDrafter)
-        torch.nn.Module.__init__(d)
         d.block_size = 3
         d.noise_token_id = 99
         d.norm = torch.nn.Identity()

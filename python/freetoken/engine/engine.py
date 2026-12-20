@@ -683,17 +683,17 @@ def _share_cpu_threads_across_ranks(tp_size: int) -> None:
 class Engine:
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
+        # Spawned workers unpickle without running EngineConfig.__post_init__.
+        # Parallel validation reads and caches model_config, including its MoE and KV counts.
+        if getattr(config, "speculative_mtp", False):
+            from freetoken.models.glm5_next.args import set_mtp_enabled
+
+            set_mtp_enabled(True)
         tp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size)
         set_parallel_state(ParallelState(tp=tp))
         # True when the family opts into ShardSpec dense slicing + split routed experts under --tp > 1
         self._uses_shard_specs = _validate_parallel(config, tp)
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
-        if getattr(config, "speculative_mtp", False):
-            # A rank process receives the config pickled, without __post_init__: the weight
-            # readers re-parse the checkpoint here and must see the same MTP layers.
-            from freetoken.models.glm5_next.args import set_mtp_enabled
-
-            set_mtp_enabled(True)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
 
@@ -1116,8 +1116,11 @@ class Engine:
     def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
         from freetoken.moe.expert_banks import is_mixed
 
-        method = shared_offload_method(self.model)
         num_moe_layers = config.model_config.num_moe_layers
+        actual = sum(1 for _ in iter_offload_moe_layers(self.model))
+        if actual != num_moe_layers:
+            raise ValueError(f"Built {actual} MoE layers for {num_moe_layers} expert banks. Check the draft layer configuration.")
+        method = shared_offload_method(self.model)
         # experts of several formats: one method per MoE layer, one slot pool per format
         layer_methods = offload_layer_methods(self.model)
         if not is_mixed(layer_methods):
