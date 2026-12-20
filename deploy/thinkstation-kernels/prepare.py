@@ -69,11 +69,12 @@ def main():
             ("TRITON_CACHE_DIR", ".triton/cache"),
             ("FREETOKEN_JIT_CACHE_DIR", ".cache/freetoken/jit"),
             ("TVM_FFI_CACHE_DIR", ".cache/tvm-ffi"),
+            ("PYTORCH_KERNEL_CACHE_PATH", ".cache/torch/kernels"),
             ("CUDA_CACHE_PATH", ".nv/ComputeCache"),
         ):
             seed_tree(Path.home() / old, Path(os.environ[key]))
     for key in ("TRITON_CACHE_DIR", "FREETOKEN_JIT_CACHE_DIR", "TVM_FFI_CACHE_DIR",
-                "TORCHINDUCTOR_CACHE_DIR", "CUDA_CACHE_PATH"):
+                "TORCHINDUCTOR_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "PYTORCH_KERNEL_CACHE_PATH", "CUDA_CACHE_PATH"):
         Path(os.environ[key]).mkdir(parents=True, exist_ok=True)
 
     from flashinfer.jit import env
@@ -87,6 +88,13 @@ def main():
         original = Path.home() / ".cache/flashinfer" / env.FLASHINFER_WORKSPACE_DIR.relative_to(env.FLASHINFER_CACHE_DIR)
         promote(original / "cached_ops", aot)
     if not args.check:
+        # FlashInfer itself keys the build directory only by version and GPU.
+        # Do not promote outputs from an earlier torch or TVM-FFI installation.
+        marker = env.FLASHINFER_WORKSPACE_DIR / "runtime-abi"
+        if marker.exists() and marker.read_text() != aot.name:
+            raise RuntimeError("Runtime ABI changed. Select a fresh FLASHINFER_WORKSPACE_BASE before serving.")
+        if not marker.exists():
+            marker.write_text(aot.name)
         # New shapes from earlier launches are available as prebuilt modules on the next start.
         promote(env.FLASHINFER_JIT_DIR, aot)
     spec = gen_sampling_module()
