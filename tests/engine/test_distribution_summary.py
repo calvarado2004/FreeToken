@@ -17,6 +17,15 @@ def test_host_expert_bytes_sums_every_rank_local_bank():
     assert host_expert_bytes(None) == 0
 
 
+def test_shared_banks_charged_once_even_for_uneven_numa_groups():
+    cache = SimpleNamespace(bank_sources={"up": [torch.empty(11, dtype=torch.uint8)]})
+    groups = ((0, 2, 4), (1, 3), (5,))
+    placement = SimpleNamespace(bank_of=lambda rank: SimpleNamespace(ranks=next(g for g in groups if rank in g)))
+    shares = [host_expert_bytes(cache, SimpleNamespace(rank=r, placement=placement)) for r in range(6)]
+    assert shares == [4, 6, 4, 5, 3, 11]
+    assert sum(shares) == 3 * 11
+
+
 def test_physical_core_count_uses_sysfs_sibling_groups(monkeypatch):
     siblings = {0: "0,40", 40: "0,40", 1: "1,41", 41: "1,41"}
     monkeypatch.setattr(distribution, "_thread_siblings", siblings.get)

@@ -24,15 +24,20 @@ def _percent(part: int, whole: int) -> float:
     return 100.0 * part / whole if whole > 0 else 0.0
 
 
-def host_expert_bytes(cache: Any) -> int:
-    """Pinned host expert bytes owned by one TP rank."""
+def host_expert_bytes(cache: Any, split: Any = None) -> int:
+    """Attribute each NUMA bank once, sharing its cost across the ranks mapping it."""
     if cache is None:
         return 0
-    return sum(
+    size = sum(
         tensor.numel() * tensor.element_size()
         for layers in getattr(cache, "bank_sources", {}).values()
         for tensor in layers
     )
+    if split is None:
+        return size
+    ranks = split.placement.bank_of(split.rank).ranks
+    share, remainder = divmod(size, len(ranks))
+    return share + int(ranks.index(split.rank) < remainder)
 
 
 def _thread_siblings(cpu: int) -> str | None:
@@ -94,7 +99,7 @@ def local_distribution_snapshot(engine: Any) -> dict[str, Any]:
         "node_physical_cores": _physical_core_count(node_cpus),
         "cpu_workers": workers,
         "cpu_coordinator": coordinator,
-        "host_experts": host_expert_bytes(getattr(engine, "moe_offload_cache", None)),
+        "host_experts": host_expert_bytes(getattr(engine, "moe_offload_cache", None), getattr(engine, "split_experts", None)),
         "system_memory_total": _system_memory_total(),
     }
 
