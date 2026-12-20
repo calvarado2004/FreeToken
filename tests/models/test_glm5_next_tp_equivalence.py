@@ -42,7 +42,7 @@ def _run_rank(rank: int, tp: int, ckpt: str, init_file: str, out: str) -> None:
     import freetoken.models.glm5_next.kda as kda_mod
     import freetoken.models.glm5_next.model as model_mod
     from freetoken.attention.dsa_indexer_kpool import Glm5NextDSABackend
-    from freetoken.distributed import set_tp_info
+    from freetoken.distributed import ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
     from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.models.glm5_next.weight import iter_weights
@@ -53,6 +53,8 @@ def _run_rank(rank: int, tp: int, ckpt: str, init_file: str, out: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=tp)
     set_tp_info(rank=rank, size=tp)
+    group = ParallelGroup(rank, tp, impl=TorchDistributedImpl())
+    set_parallel_state(ParallelState(tp=group))
     dev = torch.device("cuda", rank)
     config = shapes._config()
 

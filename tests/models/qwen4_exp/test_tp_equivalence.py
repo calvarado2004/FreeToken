@@ -102,7 +102,7 @@ def _run_rank(rank: int, tp: int, init_file: str, out: str) -> None:
 
     import freetoken.core as core
     from freetoken.core import Batch, Context, Req, SamplingParams
-    from freetoken.distributed import set_tp_info
+    from freetoken.distributed import ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.layers.linear_attn import GatedDeltaNet
     from freetoken.models.qwen4_exp.attention import Qwen4ExpAttention, TorchDenseQSAReference
@@ -113,6 +113,8 @@ def _run_rank(rank: int, tp: int, init_file: str, out: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=tp)
     set_tp_info(rank=rank, size=tp)
+    group = ParallelGroup(rank, tp, impl=TorchDistributedImpl())
+    set_parallel_state(ParallelState(tp=group))
     dev, dtype = torch.device("cuda", rank), torch.bfloat16
     hf = _hf()
     config = parse_config(hf)

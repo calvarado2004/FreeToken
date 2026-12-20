@@ -287,6 +287,20 @@ class Glm5NextKDA(BaseOP):
         journal.kda.append(KDAVerifyRows(self, live, window, conv_in, q, k, v, g1, b))
         return core_out
 
+    def replay(self, k, v, g, beta, state_pool, indices, cu_seqlens) -> None:
+        """Advance live states over accepted verify rows (``indices``: read at column 0, write at each
+        sequence's last row, -1 elsewhere); the outputs are discarded, so k stands in for q."""
+        _fused_recurrent(
+            k, k, v, g=g, beta=beta,
+            state_pool=state_pool,
+            indices=indices,
+            cu_seqlens=cu_seqlens,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+        )
+
     def commit_verify(self, rows: KDAVerifyRows, accepted: list[int], span: int) -> None:
         """Move each request's KDA state from the anchor row to its last accepted row."""
         pool = get_global_ctx().linear_state_pool

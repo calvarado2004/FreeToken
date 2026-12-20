@@ -65,7 +65,7 @@ def _hf_tensors() -> dict[str, torch.Tensor]:
 def _run_rank(rank: int, tp: int, init_file: str, out: str) -> None:
     import torch.distributed as dist
 
-    from freetoken.distributed import set_tp_info
+    from freetoken.distributed import ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
     from freetoken.models.qwen3_vl import Qwen3VLVisionModel
     from freetoken.models.qwen4_exp.weight import _rename, _tp_slicer
     from freetoken.utils.torch_utils import torch_dtype
@@ -75,10 +75,12 @@ def _run_rank(rank: int, tp: int, init_file: str, out: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=tp)
     set_tp_info(rank=rank, size=tp)
+    group = ParallelGroup(rank, tp, impl=TorchDistributedImpl())
+    set_parallel_state(ParallelState(tp=group))
     dev = torch.device("cuda", rank)
     cut = _tp_slicer(hf_config(num_layers=4))
     with torch.device(dev), torch_dtype(torch.bfloat16):
-        tower = Qwen3VLVisionModel(_vc())
+        tower = Qwen3VLVisionModel(_vc(), group=group)
     state = {}
     for raw, tensor in _hf_tensors().items():
         name = _rename(raw)
