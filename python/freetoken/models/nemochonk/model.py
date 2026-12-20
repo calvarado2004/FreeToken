@@ -205,8 +205,9 @@ class NemoChonkForCausalLM(BaseLLMModel):
         indices = sparse_indices(query, keys[:end], weights, start, self.config.index_topk)
         pool, batch = ctx.kv_cache, ctx.batch
         q = self.linear(x, p + "wq").view(len(x), -1, 256)
-        k = self.linear(x, p + "wk").view(-1, 1, 256)
-        v = self.linear(x, p + "wv").view(-1, 1, 256)
+        # The paged cache writer takes one flat row per token, even for a single KV head.
+        k = self.linear(x, p + "wk")
+        v = self.linear(x, p + "wv")
         pool.store_kv(k, v, batch.out_loc, slot)
         table = ctx.page_table[batch.reqs[0].table_idx, :end].view(1, -1)
         # The scheduler table addresses individual tokens, even for multi-token allocator pages.

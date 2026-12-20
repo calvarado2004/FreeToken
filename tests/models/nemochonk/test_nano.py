@@ -215,7 +215,8 @@ def _checkpoint_worker(rank, path):
     engine = Engine(config)
     try:
         page = engine.page_table[0]
-        page[:len(ids)] = torch.arange(len(ids), dtype=torch.int32, device=engine.device)
+        budget = 96
+        page[:len(ids) + budget] = torch.arange(len(ids) + budget, dtype=torch.int32, device=engine.device)
 
         def run(uid, start, end, phase):
             req = Req(torch.tensor(ids[:end], dtype=torch.int32), 0, start, 1, uid, None, None)
@@ -238,6 +239,21 @@ def _checkpoint_worker(rank, path):
         print(f"rank {rank} chunked vs whole logits cosine {similarity}, "
               f"top tokens {whole.argmax().item()} / {replay.argmax().item()}")
         assert similarity > 0.99
+        prompt_len = len(ids)
+        for _ in range(budget):
+            token = replay.argmax().item()
+            if token == tokenizer.eos_token_id:
+                break
+            ids.append(token)
+            replay = run(1, len(ids) - 1, len(ids), "decode")
+        if rank == 0:
+            from freetoken.server.reasoning_parser import NanoReasoningParser
+
+            response = tokenizer.decode(ids[prompt_len:])
+            answer = NanoReasoningParser().detect_and_parse(response).normal_text
+            print(f"greedy decode {len(ids) - prompt_len} tokens, EOS={token == tokenizer.eos_token_id}, "
+                  f"answer={answer!r}")
+        assert len(ids) > prompt_len and torch.isfinite(replay).all()
     finally:
         engine.shutdown()
 
