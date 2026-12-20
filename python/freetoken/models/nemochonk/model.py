@@ -1,12 +1,15 @@
 """Single-stream Nano text decoder. The scheduler owns the paged KV and expert pools."""
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
 from freetoken.distributed import ShardSpec, get_parallel
 from freetoken.layers import make_moe_layer
+from freetoken.layers.moe import OffloadMoELayer
 from freetoken.models.blocks import BaseLLMModel
 
 from .config import NanoConfig
@@ -65,6 +68,36 @@ def rms(x, weight, eps):
     return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * weight.float()).bfloat16()
 
 
+class NanoOffloadMoE(OffloadMoELayer):
+    """Keep routed shards in the same GPU slots through prefill and verification."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.reuse_prefill = os.getenv("FREETOKEN_NANO_FULL_PREFILL") != "1"
+
+    def _prefill_routed(self, hidden_states, topk_weights, topk_ids):
+        cache = self.offload_cache
+        assert cache is not None
+        # Use the same policy for every layer. Whole-layer double buffering
+        # prefetches the next layer and invalidates the slots under its buffers.
+        if (not self.reuse_prefill or cache.source_runs is None or cache.decode_target != "gpu"
+                or len(cache.pool_sizes) != 1 or cache.cache_size < self.num_experts
+                or cache.collect_stats or cache.collect_decode_freq):
+            return super()._prefill_routed(hidden_states, topk_weights, topk_ids)
+
+        # Flashlib deduplicates a K x K tile. Limit K to 80 routes and leave
+        # the GEMM batched. All groups touch at most num_experts distinct slots
+        # in total, so LRU cannot evict any earlier group before the GEMM.
+        for routes in topk_ids.split(8):
+            cache.ensure_experts(self.layer_id, routes)
+            cache.copy_missing()
+        return self._expert_gemm(
+            cache, hidden_states, topk_weights, topk_ids,
+            views=cache.pool_bank_views(self.layer_id), n=None,
+            alphas=cache.alphas_for_slots(self.layer_id), is_prefill=True,
+        )
+
+
 class NemoChonkForCausalLM(BaseLLMModel):
     def __init__(self, config: NanoConfig):
         self.config = config
@@ -98,6 +131,7 @@ class NemoChonkForCausalLM(BaseLLMModel):
                 self._ffn(prefix + "shared_experts.", 4096)
                 expert = make_moe_layer(
                     config, layer_id=block.bank, hidden_size=768, activation="squared_relu",
+                    offload_cls=NanoOffloadMoE,
                     limit=config.clamp, quant_config=config.quant, prefix=prefix + "experts",
                 )
                 self.experts.append(expert)

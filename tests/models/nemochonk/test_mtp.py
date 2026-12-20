@@ -134,6 +134,86 @@ def _run(rank, path):
             spec.release(req)
         return result
 
+    def compare_io():
+        from pathlib import Path
+        from unittest.mock import patch
+
+        cache = engine.moe_offload_cache
+        assert cache.source_runs is not None and cache.prefill_overlap
+        assert not cache.collect_stats and not cache.collect_decode_freq
+        experts = engine.model.experts
+        full_rows = len(experts) * cache.num_experts
+        row_bytes = sum(t[0].nbytes for t in cache.pool_bank_views(0))
+        copied = torch.zeros_like(cache.num_indices)
+        copy = cache.copy_missing
+
+        def counted_copy():
+            copied.add_(cache.num_indices)
+            copy()
+
+        def run(ids, reuse):
+            for layer in experts:
+                layer.reuse_prefill = reuse
+            cache.reset()
+            copied.zero_()
+            pool[0, :len(ids)] = ids.to(engine.device)
+            logits = []
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for start in range(0, len(ids), 128):
+                req = Req(ids[:start + 128], 0, start, 128, 42, SamplingParams(), None)
+                batch = batch_for(req, "prefill")
+                batch.features = spec.feature_sink(batch)
+                logits.append(engine.forward_logits(batch).clone())
+                first = logits[-1].argmax(-1)
+                req.complete_one()
+                spec.on_prefill(batch, first)
+            torch.cuda.synchronize()
+            duration = time.perf_counter() - t0
+            rows = copied.item() if reuse else full_rows * len(logits)
+            assert 0 < rows <= full_rows * len(logits)
+            copied.zero_()
+            pool[0, req.cached_len] = first[0]
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(16):
+                req.widen_pending(3)
+                spec.propose_into([req], pool)
+                step = spec.verify_step(batch_for(req, "verify"), BatchSamplingArgs(None))
+                step.copy_done_event.synchronize()
+                n = int(step.emitted_cpu[0]) + 1
+                req.commit_pending(n)
+                pool[0, req.cached_len] = step.next_tokens_gpu[0, n - 1]
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter() - t0
+            spec.release(req)
+            tokens = pool[0, len(ids):req.cached_len + 1].cpu()
+            if rank == 0:
+                print(f"NANO_IO reuse={reuse} prompt={len(ids)} rows={rows} "
+                      f"GiB={rows * row_bytes / 2**30:.3f} seconds={duration:.3f} "
+                      f"decode_rows={copied.item()} tokens={len(tokens)-1} "
+                      f"tps={(len(tokens)-1)/elapsed:.3f}", flush=True)
+            return torch.cat(logits).cpu(), tokens
+
+        with patch.object(cache, "copy_missing", counted_copy):
+            prompts = [
+                "The archive contains routine notes about local weather and gardening.\n" * 120,
+                Path(__file__).read_text(),
+            ]
+            for i, prompt in enumerate(prompts):
+                ids = renderer.render_ids([{"role": "user", "content": prompt}], [], {"reasoning_effort": "low"})
+                ids = torch.tensor(ids[:1024], dtype=torch.int32)
+                assert len(ids) == 1024
+                if i == 0:
+                    for reuse in (False, True):
+                        run(ids[:128], reuse)
+                a, b = [run(ids, reuse) for reuse in ((False, True) if i == 0 else (True, False))]
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+                if rank == 0:
+                    print(f"NANO_IO {i} exact prefill logits and verified tokens", flush=True)
+        for layer in experts:
+            layer.reuse_prefill = True
+
     def exercise_long():
         # Allocate and touch the entire history. This checks addressing and memory at
         # the limit with synthetic KV, without claiming a full-length quality test.
@@ -197,6 +277,8 @@ def _run(rank, path):
                   f"peak_reserved_MiB={torch.cuda.max_memory_reserved()//2**20}", flush=True)
 
     try:
+        if os.getenv("NEMOCHONK_IO_AB"):
+            compare_io()
         for i, (prompt, budget) in enumerate((
             ("What is two plus two?", 96),
             ("List the integers from 1 through 200 separated by commas.", 128),
